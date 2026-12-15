@@ -122,64 +122,87 @@ async fn call_u32(conn: &Connection, bus: &str, path: &str, method: &str) -> Opt
 
 pub struct TreeOpts { pub max_nodes: usize, pub max_depth: usize, pub timeout: Duration, pub include_text: bool }
 
+const NODE_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn call_budget(elapsed: Duration, deadline: Duration, per_call: Duration) -> Option<Duration> {
+    let left = deadline.checked_sub(elapsed).filter(|d| !d.is_zero())?;
+    Some(left.min(per_call))
+}
+
 pub async fn fetch_tree(conn: &Connection, opts: &TreeOpts) -> Result<A11yNode, String> {
     let started = Instant::now();
     let mut count = 0usize;
-    // Root children are applications.
     let root_bus = "org.a11y.atspi.Registry".to_string();
     let root_path = "/org/a11y/atspi/accessible/root".to_string();
-    // Hard outer bound: per-node checks between calls cannot interrupt a
-    // single hung D-Bus call, so wrap the whole walk in a timeout.
-    let budget = opts.timeout + Duration::from_secs(2);
-    tokio::time::timeout(budget, build_node(conn, &root_bus, &root_path, 0, opts, &mut count, started)).await
-        .map_err(|_| format!("accessibility tree timed out after {budget:?} (an application on the a11y bus is likely hung)"))?
+    build_node(conn, &root_bus, &root_path, 0, opts, &mut count, started).await
+}
+
+fn error_node(bus: &str, path: &str, error: String) -> A11yNode {
+    A11yNode { ref_id: format!("{bus}|{path}"), name: None, role: None, role_id: None, states: vec![], text: None, actions: vec![], extents_screen: None, extents_note: None, children: vec![], error: Some(error) }
+}
+
+async fn fill_node(conn: &Connection, bus: &str, path: &str, opts: &TreeOpts, node: &mut A11yNode) -> Result<(), String> {
+    node.name = get_name(conn, bus, path).await;
+    node.role_id = call_u32(conn, bus, path, "GetRole").await;
+    if let Ok(proxy) = Proxy::new(conn, BusName::try_from(bus).map_err(|e| e.to_string())?, ObjectPath::try_from(path).map_err(|e| e.to_string())?, InterfaceName::try_from("org.a11y.atspi.Accessible").map_err(|e| e.to_string())?).await {
+        node.role = proxy.call::<_, _, String>("GetRoleName", &()).await.ok();
+        node.states = proxy.call::<_, _, Vec<u32>>("GetStates", &()).await.unwrap_or_default();
+    }
+    if let Ok(proxy) = Proxy::new(conn, bus.to_string(), path.to_string(), "org.a11y.atspi.Action").await {
+        if let Ok(actions) = proxy.call::<_, _, Vec<(String, String, String)>>("GetActions", &()).await {
+            node.actions = actions.into_iter().map(|a| a.0).collect();
+        }
+    }
+    // Text values are whatever the app exposes; callers must treat them as sensitive.
+    if opts.include_text {
+        if let Ok(proxy) = Proxy::new(conn, bus.to_string(), path.to_string(), "org.a11y.atspi.Text").await {
+            let count_chars: Result<i32, _> = proxy.get_property("CharacterCount").await;
+            if let Ok(n) = count_chars { if n > 0 && n <= 4096 { node.text = proxy.call::<_, _, String>("GetText", &(0i32, n)).await.ok(); } }
+        }
+    }
+    // Proxy::new does not verify the interface exists, so a proxy error is a construction failure, not proof of absence.
+    match Proxy::new(conn, bus.to_string(), path.to_string(), "org.a11y.atspi.Component").await {
+        Ok(proxy) => match proxy.call::<_, _, (i32, i32, i32, i32)>("GetExtents", &(1u32)).await {
+            Ok((x, y, w, h)) if w > 0 && h > 0 => node.extents_screen = Some([x, y, w, h]),
+            Ok(_) => node.extents_note = Some("component reported empty extents; not usable as pointer geometry".into()),
+            Err(e) => node.extents_note = Some(format!("extents unavailable: {e}")),
+        },
+        Err(e) => node.extents_note = Some(format!("extents unavailable (Component proxy could not be created): {e}")),
+    }
+    Ok(())
+}
+
+async fn fetch_children(conn: &Connection, bus: &str, path: &str) -> Option<Vec<(String, OwnedObjectPath)>> {
+    let proxy = Proxy::new(conn, bus.to_string(), path.to_string(), "org.a11y.atspi.Accessible").await.ok()?;
+    proxy.call("GetChildren", &()).await.ok()
 }
 
 fn build_node<'a>(conn: &'a Connection, bus: &'a str, path: &'a str, depth: usize, opts: &'a TreeOpts, count: &'a mut usize, started: Instant) -> Pin<Box<dyn Future<Output = Result<A11yNode, String>> + Send + 'a>> {
     Box::pin(async move {
         *count += 1;
-        let mut node = A11yNode { ref_id: format!("{bus}|{path}"), name: get_name(conn, bus, path).await,
-            role: None, role_id: None, states: vec![], text: None, actions: vec![], extents_screen: None, extents_note: None, children: vec![], error: None };
-        node.role_id = call_u32(conn, bus, path, "GetRole").await;
-        if let Ok(proxy) = Proxy::new(conn, BusName::try_from(bus).map_err(|e| e.to_string())?, ObjectPath::try_from(path).map_err(|e| e.to_string())?, InterfaceName::try_from("org.a11y.atspi.Accessible").map_err(|e| e.to_string())?).await {
-            node.role = proxy.call::<_, _, String>("GetRoleName", &()).await.ok();
-            node.states = proxy.call::<_, _, Vec<u32>>("GetStates", &()).await.unwrap_or_default();
+        let mut node = error_node(bus, path, String::new());
+        node.error = None;
+        let Some(budget) = call_budget(started.elapsed(), opts.timeout, NODE_TIMEOUT) else {
+            node.error = Some(format!("tree deadline {:?} reached before this node was read", opts.timeout));
+            return Ok(node);
+        };
+        match tokio::time::timeout(budget, fill_node(conn, bus, path, opts, &mut node)).await {
+            Err(_) => node.error = Some(format!("application did not answer within {budget:?}; node left incomplete")),
+            Ok(Err(e)) => node.error = Some(e),
+            Ok(Ok(())) => {}
         }
-        // Actions
-        if let Ok(proxy) = Proxy::new(conn, bus.to_string(), path.to_string(), "org.a11y.atspi.Action").await {
-            if let Ok(actions) = proxy.call::<_, _, Vec<(String, String, String)>>("GetActions", &()).await {
-                node.actions = actions.into_iter().map(|a| a.0).collect();
-            }
-        }
-        // Text (bounded; protected values are whatever the app exposes — callers must treat as sensitive)
-        if opts.include_text {
-            if let Ok(proxy) = Proxy::new(conn, bus.to_string(), path.to_string(), "org.a11y.atspi.Text").await {
-                let count_chars: Result<i32, _> = proxy.get_property("CharacterCount").await;
-                if let Ok(n) = count_chars { if n > 0 && n <= 4096 { node.text = proxy.call::<_, _, String>("GetText", &(0i32, n)).await.ok(); } }
-            }
-        }
-        // Extents: coordinate type 1 = screen. Failure is reported, not guessed.
-        // Note: Proxy::new does not verify the interface exists, so a proxy
-        // error here is a construction failure, not proof of absence.
-        match Proxy::new(conn, bus.to_string(), path.to_string(), "org.a11y.atspi.Component").await {
-            Ok(proxy) => match proxy.call::<_, _, (i32, i32, i32, i32)>("GetExtents", &(1u32)).await {
-                Ok((x, y, w, h)) if w > 0 && h > 0 => node.extents_screen = Some([x, y, w, h]),
-                Ok(_) => node.extents_note = Some("component reported empty extents; not usable as pointer geometry".into()),
-                Err(e) => node.extents_note = Some(format!("extents unavailable: {e}")),
-            },
-            Err(e) => node.extents_note = Some(format!("extents unavailable (Component proxy could not be created): {e}")),
-        }
-        if depth < opts.max_depth && *count < opts.max_nodes && started.elapsed() < opts.timeout {
-            if let Ok(proxy) = Proxy::new(conn, bus.to_string(), path.to_string(), "org.a11y.atspi.Accessible").await {
-                if let Ok(children) = proxy.call::<_, _, Vec<(String, OwnedObjectPath)>>("GetChildren", &()).await {
-                    for (cbus, cpath) in children {
-                        if *count >= opts.max_nodes || started.elapsed() >= opts.timeout { node.error = Some(format!("truncated at {} nodes / {:?} timeout", opts.max_nodes, opts.timeout)); break; }
-                        match build_node(conn, &cbus, cpath.as_str(), depth + 1, opts, count, started).await {
-                            Ok(child) => node.children.push(child),
-                            Err(e) => node.children.push(A11yNode { ref_id: format!("{cbus}|{cpath}"), name: None, role: None, role_id: None, states: vec![], text: None, actions: vec![], extents_screen: None, extents_note: None, children: vec![], error: Some(e) }),
-                        }
+        if depth < opts.max_depth && *count < opts.max_nodes {
+            let Some(budget) = call_budget(started.elapsed(), opts.timeout, NODE_TIMEOUT) else { return Ok(node) };
+            match tokio::time::timeout(budget, fetch_children(conn, bus, path)).await {
+                Err(_) => { node.error.get_or_insert_with(|| format!("GetChildren did not answer within {budget:?}")); }
+                Ok(None) => {}
+                Ok(Some(children)) => for (cbus, cpath) in children {
+                    if *count >= opts.max_nodes || started.elapsed() >= opts.timeout { node.error = Some(format!("truncated at {} nodes / {:?} timeout", opts.max_nodes, opts.timeout)); break; }
+                    match build_node(conn, &cbus, cpath.as_str(), depth + 1, opts, count, started).await {
+                        Ok(child) => node.children.push(child),
+                        Err(e) => node.children.push(error_node(&cbus, cpath.as_str(), e)),
                     }
-                }
+                },
             }
         }
         Ok(node)
@@ -230,4 +253,25 @@ pub async fn read_text_of(conn: &Connection, bus: &str, path: &str) -> Option<St
     let n: i32 = proxy.get_property("CharacterCount").await.ok()?;
     if n <= 0 { return Some(String::new()); }
     proxy.call::<_, _, String>("GetText", &(0i32, n.min(8192))).await.ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const S: fn(u64) -> Duration = Duration::from_secs;
+
+    #[test]
+    fn call_budget_caps_per_call_and_deadline() {
+        assert_eq!(call_budget(S(0), S(30), S(2)), Some(S(2)));
+        assert_eq!(call_budget(S(29), S(30), S(2)), Some(S(1)));
+        assert_eq!(call_budget(S(30), S(30), S(2)), None);
+        assert_eq!(call_budget(S(31), S(30), S(2)), None);
+    }
+
+    #[test]
+    fn error_node_carries_ref_and_error() {
+        let n = error_node("b", "/p", "boom".into());
+        assert_eq!(n.ref_id, "b|/p");
+        assert_eq!(n.error.as_deref(), Some("boom"));
+    }
 }
