@@ -54,20 +54,33 @@ pub fn start(id: String, target: TargetSpec, path: std::path::PathBuf, fps: u32,
         let frames = frames.clone(); let stop_flag = stop_flag.clone(); let error = error.clone();
         std::thread::spawn(move || {
             let started = Instant::now();
-            let frame_interval = std::time::Duration::from_millis((1000 / fps.max(1)) as u64);
-            let mut next = Instant::now();
-            // Write the probed first frame.
-            if stdin.write_all(&first.rgba).is_ok() { frames.fetch_add(1, Ordering::Relaxed); }
-            loop {
+            let interval_ns = 1_000_000_000u64 / fps.max(1) as u64;
+            let mut last = first.rgba;
+            let mut written = 0u64;
+            'rec: loop {
                 if stop_flag.load(Ordering::Relaxed) { break; }
-                if started.elapsed().as_millis() as u64 >= max_duration_ms { break; }
-                if Instant::now() < next { std::thread::sleep(std::time::Duration::from_millis(5)); continue; }
-                next = Instant::now() + frame_interval;
+                let elapsed_ns = started.elapsed().as_nanos() as u64;
+                if elapsed_ns / 1_000_000 >= max_duration_ms { break; }
+                // At most one second of duplicates per pass: an encoder slower than fps then falls behind instead of freezing the video.
+                let due = due_frames(elapsed_ns, interval_ns).min(written + fps.max(1) as u64);
+                while written < due {
+                    if stop_flag.load(Ordering::Relaxed) { break 'rec; }
+                    if stdin.write_all(&last).is_err() { *error.lock().unwrap() = Some("ffmpeg stdin closed unexpectedly".into()); break 'rec; }
+                    written += 1;
+                    frames.fetch_add(1, Ordering::Relaxed);
+                }
+                let wait_ns = (written * interval_ns).saturating_sub(elapsed_ns);
+                let mut left = std::time::Duration::from_nanos(wait_ns);
+                while !left.is_zero() && !stop_flag.load(Ordering::Relaxed) {
+                    let step = left.min(std::time::Duration::from_millis(50));
+                    std::thread::sleep(step);
+                    left -= step;
+                }
+                if stop_flag.load(Ordering::Relaxed) { break; }
                 match capture_output(&target, output.as_deref()) {
                     Ok(cap) => {
                         if cap.width != w || cap.height != h { *error.lock().unwrap() = Some(format!("output size changed mid-recording ({}x{} -> {}x{}); recording stopped", w, h, cap.width, cap.height)); break; }
-                        if stdin.write_all(&cap.rgba).is_err() { *error.lock().unwrap() = Some("ffmpeg stdin closed unexpectedly".into()); break; }
-                        frames.fetch_add(1, Ordering::Relaxed);
+                        last = cap.rgba;
                     }
                     Err(e) => { *error.lock().unwrap() = Some(format!("capture failed mid-recording: {e}")); break; }
                 }
@@ -88,4 +101,23 @@ pub fn start(id: String, target: TargetSpec, path: std::path::PathBuf, fps: u32,
         })
     };
     Ok(Recording { id, path, target_id, started: Instant::now(), frames, stop_flag, error, handle: Some(handle), fps })
+}
+
+fn due_frames(elapsed_ns: u64, interval_ns: u64) -> u64 {
+    elapsed_ns / interval_ns + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::due_frames;
+
+    #[test]
+    fn slots_follow_wall_clock() {
+        let i = 1_000_000_000 / 30;
+        assert_eq!(due_frames(0, i), 1);
+        assert_eq!(due_frames(i - 1, i), 1);
+        assert_eq!(due_frames(i, i), 2);
+        assert_eq!(due_frames(4_000_000_000, i), 121);
+        assert_eq!(due_frames(10 * i + 5 * i / 2, i), 13);
+    }
 }
