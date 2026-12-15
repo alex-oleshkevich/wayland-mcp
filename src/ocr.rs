@@ -1,5 +1,5 @@
 //! CPU OCR via ocrs. Models live in --ocr-dir or $XDG_CACHE_HOME/ocrs
-//! (text-detection.rten / text-recognition.rten). They are downloaded ONLY on an OCR
+//! (text-detection.onnx / text-recognition.onnx, or a legacy .rten pair). They are downloaded ONLY on an OCR
 //! request that opts into downloading; `doctor` never triggers this.
 use image::RgbaImage;
 use serde::Serialize;
@@ -13,31 +13,53 @@ pub fn model_dir() -> PathBuf {
     let cache = std::env::var("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache"));
     cache.join("ocrs")
 }
-pub fn model_paths() -> (PathBuf, PathBuf) { let d = model_dir(); (d.join("text-detection.rten"), d.join("text-recognition.rten")) }
+pub fn pick_names(has: impl Fn(&str) -> bool) -> (&'static str, &'static str, &'static str) {
+    let onnx = ("text-detection.onnx", "text-recognition.onnx", "onnx");
+    let rten = ("text-detection.rten", "text-recognition.rten", "rten");
+    if !(has(onnx.0) && has(onnx.1)) && has(rten.0) && has(rten.1) { rten } else { onnx }
+}
+pub fn model_paths() -> (PathBuf, PathBuf) {
+    let d = model_dir();
+    let (det, rec, _) = pick_names(|n| d.join(n).exists());
+    (d.join(det), d.join(rec))
+}
 
 pub fn ensure_models(download: bool) -> Result<(PathBuf, PathBuf), String> {
     let (det, rec) = model_paths();
     if det.exists() && rec.exists() { return Ok((det, rec)); }
     if !download {
-        return Err(format!("OCR models not installed at {} (missing {}). Re-run with download_models:true to fetch them from the ocrs model host, or start the server with --ocr-dir pointing at a directory containing text-detection.rten and text-recognition.rten. The bundled ocrs alphabet covers Latin scripts; other scripts need a matching custom model/alphabet.", model_dir().display(),
-            [(!det.exists()).then_some("text-detection.rten"), (!rec.exists()).then_some("text-recognition.rten")].into_iter().flatten().collect::<Vec<_>>().join(", ")));
+        return Err(format!("OCR models not installed at {} (missing {}). Re-run with download_models:true to fetch them from the ocrs model host, or start the server with --ocr-dir pointing at a directory containing text-detection.onnx and text-recognition.onnx (legacy .rten pairs also work). The bundled ocrs alphabet covers Latin scripts; other scripts need a matching custom model/alphabet.", model_dir().display(),
+            [(!det.exists()).then_some("text-detection.onnx"), (!rec.exists()).then_some("text-recognition.onnx")].into_iter().flatten().collect::<Vec<_>>().join(", ")));
     }
     std::fs::create_dir_all(model_dir()).map_err(|e| format!("create OCR model dir: {e}"))?;
-    for (url, path) in [("https://ocrs-models.s3-accelerate.amazonaws.com/text-detection.rten", &det), ("https://ocrs-models.s3-accelerate.amazonaws.com/text-recognition.rten", &rec)] {
-        let tmp = path.with_extension("rten.part");
-        let status = std::process::Command::new("curl").args(["-fL", "--max-time", "300", "-o"]).arg(&tmp).arg(url).status().map_err(|e| format!("curl for OCR model: {e}"))?;
+    for name in ["text-detection.onnx", "text-recognition.onnx"] {
+        let url = format!("https://ocrs-models.s3-accelerate.amazonaws.com/{name}");
+        let path = model_dir().join(name);
+        let tmp = path.with_extension("onnx.part");
+        let status = std::process::Command::new("curl").args(["-fL", "--max-time", "300", "-o"]).arg(&tmp).arg(&url).status().map_err(|e| format!("curl for OCR model: {e}"))?;
         if !status.success() { let _ = std::fs::remove_file(&tmp); return Err(format!("downloading OCR model from {url} failed (curl exit {status})")); }
-        std::fs::rename(&tmp, path).map_err(|e| format!("install OCR model: {e}"))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("install OCR model: {e}"))?;
     }
-    Ok((det, rec))
+    Ok(model_paths())
+}
+
+type Engine = std::sync::Arc<ocrs::OcrEngine>;
+static ENGINE: std::sync::Mutex<Option<(PathBuf, PathBuf, Engine)>> = std::sync::Mutex::new(None);
+
+fn engine(det: &PathBuf, rec: &PathBuf) -> Result<Engine, String> {
+    let mut slot = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((d, r, e)) = slot.as_ref() { if d == det && r == rec { return Ok(e.clone()); } }
+    let det_model = rten::Model::load_file(det).map_err(|e| format!("load detection model: {e}"))?;
+    let rec_model = rten::Model::load_file(rec).map_err(|e| format!("load recognition model: {e}"))?;
+    let e = std::sync::Arc::new(ocrs::OcrEngine::new(ocrs::OcrEngineParams { detection_model: Some(det_model), recognition_model: Some(rec_model), ..Default::default() })
+        .map_err(|e| format!("init OCR engine: {e}"))?);
+    *slot = Some((det.clone(), rec.clone(), e.clone()));
+    Ok(e)
 }
 
 pub fn run_ocr(img: &RgbaImage, download_models: bool) -> Result<Vec<OcrWord>, String> {
     let (det, rec) = ensure_models(download_models)?;
-    let det_model = rten::Model::load_file(&det).map_err(|e| format!("load detection model: {e}"))?;
-    let rec_model = rten::Model::load_file(&rec).map_err(|e| format!("load recognition model: {e}"))?;
-    let engine = ocrs::OcrEngine::new(ocrs::OcrEngineParams { detection_model: Some(det_model), recognition_model: Some(rec_model), ..Default::default() })
-        .map_err(|e| format!("init OCR engine: {e}"))?;
+    let engine = engine(&det, &rec)?;
     // ocrs consumes RGB (3-channel HWC).
     use ocrs::TextItem as _;
     let mut rgb = Vec::with_capacity((img.width() * img.height() * 3) as usize);
@@ -62,4 +84,19 @@ pub fn run_ocr(img: &RgbaImage, download_models: bool) -> Result<Vec<OcrWord>, S
         }
     }
     Ok(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_names;
+
+    #[test]
+    fn prefers_onnx_then_legacy_rten() {
+        const ALL: [&str; 4] = ["text-detection.onnx", "text-recognition.onnx", "text-detection.rten", "text-recognition.rten"];
+        let pick = |files: &[&str]| pick_names(|n| files.contains(&n)).2;
+        assert_eq!(pick(&ALL), "onnx");
+        assert_eq!(pick(&ALL[2..]), "rten");
+        assert_eq!(pick(&[ALL[0], ALL[2], ALL[3]]), "rten");
+        assert_eq!(pick(&[]), "onnx");
+    }
 }
