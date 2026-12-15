@@ -107,7 +107,7 @@ fn run(spec: TargetSpec, rx: mpsc::Receiver<Cmd>) -> Result<(), String> {
     let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 4..=6, ()).map_err(|_| "wl_compositor missing".to_string())?;
     let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).map_err(|_| "wl_shm missing".to_string())?;
     let shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 = globals.bind(&qh, 1..=4, ()).map_err(|_| "layer shell missing".to_string())?;
-    let out_global = globals.contents().clone_list().iter().find(|g| g.interface == "wl_output").map(|g| g.name).ok_or("wl_output missing")?;
+    let out_global = globals.contents().clone_list().iter().find(|g| Some(g.name) == disc.output_names.first().copied()).map(|g| g.name).ok_or("wl_output missing")?;
     let output: wl_output::WlOutput = globals.registry().bind(out_global, 1, &qh, ());
     let surface = compositor.create_surface(&qh, ());
     let layer = shell.get_layer_surface(&surface, Some(&output), zwlr_layer_shell_v1::Layer::Overlay, "wayland-mcp-indicator".into(), &qh, ());
@@ -369,6 +369,16 @@ impl Buffers {
     }
 }
 
+fn ring_pixels(cx: i32, cy: i32, w: u32, h: u32) -> Vec<(u32, u32)> {
+    let mut v = Vec::new();
+    for dy in -16i32..=16 { for dx in -16i32..=16 {
+        let d = dx * dx + dy * dy;
+        let (x, y) = (cx + dx, cy + dy);
+        if (100..=256).contains(&d) && x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h { v.push((x as u32, y as u32)); }
+    } }
+    v
+}
+
 fn draw_pixels(pixels: &mut [u8], w: u32, h: u32, history: &VecDeque<(String, Instant)>, x: Option<f64>, y: Option<f64>, output: &crate::coords::OutputInfo) {
     let stride = w * 4;
     // ARGB8888 little-endian bytes: B,G,R,A. Accent: orange-red.
@@ -381,11 +391,9 @@ fn draw_pixels(pixels: &mut [u8], w: u32, h: u32, history: &VecDeque<(String, In
     draw_history_panel(pixels, stride, w, h, history);
     if let (Some(lx), Some(ly)) = (x, y) {
         let cx = (lx - output.logical.x as f64) as i32; let cy = (ly - output.logical.y as f64) as i32;
-        for dy in -16i32..=16 { for dx in -16i32..=16 {
-            if dx * dx + dy * dy <= 256 && dx * dx + dy * dy >= 100 {
-                set(pixels, (cx + dx).max(0) as u32, (cy + dy).max(0) as u32, 255, 90, 0, 230);
-            }
-        } }
+        if cx >= 0 && cy >= 0 && (cx as u32) < w && (cy as u32) < h {
+            for (px, py) in ring_pixels(cx, cy, w, h) { set(pixels, px, py, 255, 90, 0, 230); }
+        }
     }
     draw_history_text(pixels, stride, w, h, history);
 }
@@ -576,8 +584,18 @@ fn glyph(c: char) -> [&'static str; 7] {
 
 #[cfg(test)]
 mod tests {
-    use super::{action_label, typed_label};
+    use super::{action_label, ring_pixels, typed_label};
     use serde_json::json;
+
+    #[test]
+    fn ring_clips_instead_of_smearing() {
+        let v = ring_pixels(2, 50, 100, 100);
+        assert!(!v.is_empty());
+        assert!(v.iter().all(|&(x, _)| x <= 18));
+        let mut u = v.clone(); u.sort(); u.dedup(); assert_eq!(u.len(), v.len());
+        assert!(ring_pixels(-40, 50, 100, 100).is_empty());
+        assert!(ring_pixels(50, 50, 100, 100).len() > 100);
+    }
 
     #[test]
     fn labels_carry_the_action_values() {
