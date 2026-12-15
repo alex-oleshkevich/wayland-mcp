@@ -140,7 +140,7 @@ Options:
 | `--ocr-dir <DIR>` | Where the OCR models live. Defaults to `$XDG_CACHE_HOME/ocrs`. |
 | `--no-indicator` | Turns off the on-screen overlay that shows what the agent is doing. |
 | `--indicator-history <N>` | How many recent actions the overlay lists, newest on top (default 5, range 1-20). |
-| `--indicator-ttl-ms <MS>` | How long each action stays on the overlay before it disappears (default 3000, range 500-60000). |
+| `--indicator-ttl-ms <MS>` | How long each action stays on the overlay before it disappears (default 5000, range 500-60000). |
 | `--tools <A,B>` | Exposes only these tools. |
 | `--exclude-tools <A,B>` | Hides these tools. |
 

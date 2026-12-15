@@ -85,7 +85,7 @@ struct Cli {
           value_parser = clap::value_parser!(u8).range(1..=20))]
     indicator_history: u8,
     /// How long each action stays on the on-screen overlay.
-    #[arg(long, global = true, env = "WAYLAND_MCP_INDICATOR_TTL_MS", default_value_t = 3000, value_name = "MS",
+    #[arg(long, global = true, env = "WAYLAND_MCP_INDICATOR_TTL_MS", default_value_t = 5000, value_name = "MS",
           value_parser = clap::value_parser!(u64).range(500..=60_000))]
     indicator_ttl_ms: u64,
 }

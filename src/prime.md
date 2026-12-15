@@ -50,7 +50,7 @@ Without `-o`, image bytes are not printed: save and view the file.
 
 All subcommands accept the server's global flags: `--tools A,B`,
 `--exclude-tools A,B`, `--portal`, `--portal-timeout-ms MS`, `--touch-uinput MAPPING`,
-`--ocr-dir DIR`, `--no-indicator`, `--indicator-history N`, `--indicator-ttl-ms MS` (default 3000). Filters affect listing, schemas and dispatch,
+`--ocr-dir DIR`, `--no-indicator`, `--indicator-history N`, `--indicator-ttl-ms MS` (default 5000). Filters affect listing, schemas and dispatch,
 including batch/replay; unknown filter names fail startup. `--help` describes
 flags and environment variables. Without a subcommand, the binary runs a
 persistent MCP server over stdin/stdout, with diagnostics on stderr.
