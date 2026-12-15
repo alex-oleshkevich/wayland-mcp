@@ -260,7 +260,8 @@ impl NativeInput {
 
     pub fn move_absolute(&mut self, lx: f64, ly: f64, extent_w: u32, extent_h: u32) -> Result<(), String> {
         let p = self.require_pointer()?.clone();
-        p.motion_absolute(self.time(), lx.max(0.0) as u32, ly.max(0.0) as u32, extent_w.max(1), extent_h.max(1));
+        let (x, y, ew, eh) = absolute_motion_args(lx, ly, extent_w, extent_h);
+        p.motion_absolute(self.time(), x, y, ew, eh);
         p.frame();
         self.pointer_logical = (lx, ly);
         self.flush()
@@ -521,8 +522,25 @@ impl InputDevice {
         match self { Self::Native(n) => n.release_all(), Self::Portal(p) => p.release_all() }
     }
 }
+const MOTION_SUBPIXEL: f64 = 256.0;
+
+fn absolute_motion_args(lx: f64, ly: f64, extent_w: u32, extent_h: u32) -> (u32, u32, u32, u32) {
+    let scale = |v: f64, extent: u32| {
+        let ext = (extent.max(1) as f64 * MOTION_SUBPIXEL) as u32;
+        (((v * MOTION_SUBPIXEL).round().max(0.0) as u32).min(ext), ext)
+    };
+    let (x, ew) = scale(lx, extent_w);
+    let (y, eh) = scale(ly, extent_h);
+    (x, y, ew, eh)
+}
+
 #[cfg(test)]
 mod spare_key_tests {
+    #[test] fn absolute_motion_keeps_subpixel_and_clamps() {
+        assert_eq!(super::absolute_motion_args(100.4, 50.6, 800, 600), (25702, 12954, 204800, 153600));
+        assert_eq!(super::absolute_motion_args(-5.0, 900.0, 800, 600), (0, 153600, 204800, 153600));
+        assert_eq!(super::absolute_motion_args(1.0, 1.0, 0, 0), (256, 256, 256, 256));
+    }
     #[test] fn all_twelve_spare_keys_compile() {
         let chars: Vec<char> = "ñ¿¡áíóúçàèéê".chars().collect();
         let (_, assigned) = super::keymap_string(&chars).expect("12 spare keys must compile");
