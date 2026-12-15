@@ -15,8 +15,7 @@ use std::{collections::HashMap, os::fd::IntoRawFd, sync::{atomic::{AtomicBool, O
 #[derive(Clone, Debug)]
 pub struct StreamInfo { pub node_id: u32, pub position: (i32, i32), pub size: (i32, i32) }
 #[derive(Clone, Debug)]
-pub struct PortalFrame { pub rgba: Vec<u8>, pub width: u32, pub height: u32, /// Age of the frame when served (0 at capture in the PipeWire thread; set by the actor on Capture replies).
-    pub frame_age_ms: u128 }
+pub struct PortalFrame { pub rgba: Vec<u8>, pub width: u32, pub height: u32 }
 
 pub enum Notify {
     MotionAbsolute { stream: u32, x: f64, y: f64 },
@@ -48,8 +47,38 @@ pub struct PortalHandle {
     dead: Arc<Mutex<Option<String>>>,
 }
 
-/// node_id -> (frame sequence, when stored, frame or error)
-type Frames = Arc<Mutex<HashMap<u32, (u64, Instant, Result<PortalFrame, String>)>>>;
+type VFormat = pipewire::spa::param::video::VideoFormat;
+#[derive(Clone)]
+struct RawFrame { buf: Vec<u8>, stride: usize, w: u32, h: u32, format: VFormat }
+struct Slot { seq: u64, state: Result<RawFrame, String>, cache: Option<(u64, Result<Arc<PortalFrame>, String>)> }
+struct Peek { seq: u64, err: Option<String>, cached: Option<Result<Arc<PortalFrame>, String>> }
+/// node_id -> latest raw frame (converted lazily by Capture) or error
+type Frames = Arc<Mutex<HashMap<u32, Slot>>>;
+
+fn store_raw(map: &mut HashMap<u32, Slot>, node: u32, seq: u64, data: &[u8], stride: usize, w: u32, h: u32, format: VFormat) {
+    if let Some(Slot { seq: s, state: Ok(r), cache }) = map.get_mut(&node) {
+        r.buf.clear();
+        r.buf.extend_from_slice(data);
+        (r.stride, r.w, r.h, r.format) = (stride, w, h, format);
+        (*s, *cache) = (seq, None);
+        return;
+    }
+    map.insert(node, Slot { seq, state: Ok(RawFrame { buf: data.to_vec(), stride, w, h, format }), cache: None });
+}
+fn peek(map: &HashMap<u32, Slot>, node: u32) -> Option<Peek> {
+    let s = map.get(&node)?;
+    let cached = s.cache.as_ref().filter(|(cs, _)| *cs == s.seq).map(|(_, r)| r.clone());
+    Some(Peek { seq: s.seq, err: s.state.as_ref().err().cloned(), cached })
+}
+fn raw_for(map: &HashMap<u32, Slot>, node: u32, seq: u64) -> Option<RawFrame> {
+    map.get(&node).filter(|s| s.seq == seq).and_then(|s| s.state.as_ref().ok().cloned())
+}
+fn cache_put(map: &mut HashMap<u32, Slot>, node: u32, seq: u64, r: Result<Arc<PortalFrame>, String>) {
+    if let Some(s) = map.get_mut(&node).filter(|s| s.seq == seq) { s.cache = Some((seq, r)); }
+}
+fn convert_raw(raw: &RawFrame) -> Result<Arc<PortalFrame>, String> {
+    convert_frame(&raw.buf, raw.stride, raw.w, raw.h, raw.format).map(|rgba| Arc::new(PortalFrame { rgba, width: raw.w, height: raw.h }))
+}
 type Dead = Arc<Mutex<Option<String>>>;
 
 pub fn portal_enabled() -> bool { crate::config::get().portal }
@@ -291,32 +320,29 @@ async fn establish(session_bus: Option<String>, rx: mpsc::Receiver<Cmd>, ready: 
                 // after an action), then serve the latest frame. Refuse only when
                 // the session/stream is dead, or no frame was ever received.
                 let started_at = Instant::now();
-                let snapshot = frames.lock().unwrap().get(&node_id).map(|(seq, _, _)| *seq).unwrap_or(0);
+                let snapshot = frames.lock().unwrap().get(&node_id).map(|s| s.seq).unwrap_or(0);
                 let ever_received = snapshot > 0;
                 let fresh_wait = Duration::from_millis(300);
                 let first_frame_wait = Duration::from_secs(3);
                 let result = loop {
                     if let Some(reason) = dead.lock().unwrap().clone() { break Err(format!("portal session ended: {reason}")); }
-                    let got = frames.lock().unwrap().get(&node_id).cloned();
+                    let got = peek(&frames.lock().unwrap(), node_id);
                     match got {
-                        Some((seq, _, Err(e))) if seq > snapshot => break Err(e),
-                        Some((_, _, Err(e))) => break Err(e),
-                        Some((seq, at, Ok(f))) if seq > snapshot => {
-                            let mut f = f;
-                            f.frame_age_ms = at.elapsed().as_millis();
-                            break Ok(f);
+                        Some(Peek { err: Some(e), .. }) => break Err(e),
+                        Some(p) if p.seq > snapshot || started_at.elapsed() >= fresh_wait => {
+                            let r = match p.cached {
+                                Some(r) => r,
+                                None => {
+                                    let raw = raw_for(&frames.lock().unwrap(), node_id, p.seq);
+                                    let Some(raw) = raw else { continue };
+                                    let r = convert_raw(&raw);
+                                    cache_put(&mut frames.lock().unwrap(), node_id, p.seq, r.clone());
+                                    r
+                                }
+                            };
+                            break r.map(|f| (*f).clone());
                         }
-                        Some((_, at, Ok(f))) => {
-                            // Latest frame on a live stream; serve it once the
-                            // short fresh-wait has elapsed (or immediately if it
-                            // only just arrived within this request).
-                            if started_at.elapsed() >= fresh_wait {
-                                let mut f = f;
-                                f.frame_age_ms = at.elapsed().as_millis();
-                                break Ok(f);
-                            }
-                            tokio::time::sleep(Duration::from_millis(30)).await;
-                        }
+                        Some(_) => tokio::time::sleep(Duration::from_millis(30)).await,
                         _ => {
                             let limit = if ever_received { fresh_wait } else { first_frame_wait };
                             if started_at.elapsed() > limit {
@@ -474,7 +500,7 @@ fn run_pipewire(fd: i32, nodes: Vec<u32>, frames: Frames, stop: Arc<AtomicBool>,
                     if let Some(reason) = reason {
                         *dead.lock().unwrap() = Some(reason.clone());
                         let seq = frame_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                        frames.lock().unwrap().insert(node, (seq, Instant::now(), Err(reason)));
+                        frames.lock().unwrap().insert(node, Slot { seq, state: Err(reason), cache: None });
                     }
                 }
             })
@@ -502,9 +528,8 @@ fn run_pipewire(fd: i32, nodes: Vec<u32>, frames: Frames, stop: Arc<AtomicBool>,
                     let (w, h) = (format.size().width, format.size().height);
                     if w == 0 || h == 0 { return; }
                     if frame_needed_len(stride, w, h, format.format()).map_or(false, |need| raw.len() < need) { return; }
-                    let converted = convert_frame(raw, stride, w, h, format.format());
                     let seq = frame_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                    frames.lock().unwrap().insert(node, (seq, Instant::now(), converted.map(|rgba| PortalFrame { rgba, width: w, height: h, frame_age_ms: 0 })));
+                    store_raw(&mut frames.lock().unwrap(), node, seq, raw, stride, w, h, format.format());
                 }
             })
             .register().map_err(|e| format!("pw listener: {e}"))?;
@@ -542,6 +567,7 @@ fn run_pipewire(fd: i32, nodes: Vec<u32>, frames: Frames, stop: Arc<AtomicBool>,
     drop(streams);
     Ok(())
 }
+
 
 fn frame_bpp(format: pipewire::spa::param::video::VideoFormat) -> Option<usize> {
     use pipewire::spa::param::video::VideoFormat as F;
@@ -594,6 +620,30 @@ mod tests {
     #[test] fn short_frame_rejected_not_panicking() {
         assert!(convert_frame(&[0u8; 8], 8, 2, 2, F::BGRA).is_err());
         assert!(convert_frame(&[0u8; 0], 0, 2, 2, F::BGRA).is_err());
+    }
+    #[test] fn raw_buffer_is_reused_across_same_size_frames() {
+        let mut m = HashMap::new();
+        store_raw(&mut m, 1, 1, &[0u8; 64], 8, 2, 2, F::BGRA);
+        let (cap, ptr) = { let r = m[&1].state.as_ref().unwrap(); (r.buf.capacity(), r.buf.as_ptr()) };
+        store_raw(&mut m, 1, 2, &[7u8; 64], 8, 2, 2, F::BGRA);
+        let r = m[&1].state.as_ref().unwrap();
+        assert_eq!((r.buf.capacity(), r.buf.as_ptr(), r.buf[0], m[&1].seq), (cap, ptr, 7, 2));
+    }
+    #[test] fn conversion_cache_is_keyed_by_seq() {
+        let mut m = HashMap::new();
+        store_raw(&mut m, 1, 1, &[1u8; 16], 8, 2, 2, F::BGRA);
+        assert!(peek(&m, 1).unwrap().cached.is_none());
+        let first = convert_raw(&raw_for(&m, 1, 1).unwrap());
+        cache_put(&mut m, 1, 1, first);
+        let a = peek(&m, 1).unwrap().cached.unwrap().unwrap();
+        let b = peek(&m, 1).unwrap().cached.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        let other = convert_raw(&raw_for(&m, 1, 1).unwrap());
+        cache_put(&mut m, 1, 99, other);
+        assert!(Arc::ptr_eq(&a, &peek(&m, 1).unwrap().cached.unwrap().unwrap()));
+        store_raw(&mut m, 1, 2, &[2u8; 16], 8, 2, 2, F::BGRA);
+        assert!(peek(&m, 1).unwrap().cached.is_none());
+        assert!(raw_for(&m, 1, 1).is_none());
     }
     #[test] fn full_frame_converts() {
         let raw = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160];
