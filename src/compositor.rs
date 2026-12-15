@@ -56,9 +56,9 @@ pub fn select(explicit: Option<Kind>, host: Option<Kind>, installed: impl Fn(Kin
 pub fn config_files(kind: Kind, width: u32, height: u32) -> Vec<(&'static str, String)> {
     match kind {
         Kind::Niri => vec![("niri-config.kdl", format!("output \"winit\" {{\n    mode \"{width}x{height}@60\"\n    scale 1\n    position x=0 y=0\n}}\n"))],
-        Kind::Sway => vec![("sway.conf", format!("output * mode --custom {width}x{height} scale 1 position 0 0\nxwayland disable\n"))],
+        Kind::Sway => vec![("sway.conf", format!("output * mode --custom {width}x{height} scale 1 position 0 0\nxwayland disable\ndefault_border none\ndefault_floating_border none\n"))],
         Kind::Hyprland => vec![("hyprland.lua", format!("hl.monitor({{ output = \"\", mode = \"{width}x{height}\", position = \"0x0\", scale = 1 }})\nhl.config({{ misc = {{ disable_hyprland_logo = true, force_default_wallpaper = 0 }}, ecosystem = {{ no_update_news = true, no_donation_nag = true }} }})\n"))],
-        Kind::Labwc => vec![("labwc/rc.xml", "<?xml version=\"1.0\"?>\n<labwc_config></labwc_config>\n".into())],
+        Kind::Labwc => vec![("labwc/rc.xml", "<?xml version=\"1.0\"?>\n<labwc_config><core><decoration>client</decoration></core><windowRules><windowRule identifier=\"*\"><action name=\"Maximize\"/></windowRule></windowRules></labwc_config>\n".into())],
         Kind::River => vec![("river-init", "if command -v rivertile >/dev/null; then riverctl default-layout rivertile; exec rivertile; fi\n".into())],
     }
 }
