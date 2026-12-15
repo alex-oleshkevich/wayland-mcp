@@ -750,7 +750,8 @@ impl Server {
             Ok(d) => {
                 push("registry", "ok", serde_json::json!({"globals": d.globals.len(), "outputs": d.outputs.len()}));
                 let has = |iface: &str| d.globals.iter().any(|(_, i, _)| i == iface);
-                push("screencopy", if has("zwlr_screencopy_manager_v1") { "available" } else { "unavailable" }, serde_json::json!({"note": "portal ScreenCast is a separate consented path"}));
+                let capture = wayland::capture_protocol(has);
+                push("screencopy", if capture.is_some() { "available" } else { "unavailable" }, serde_json::json!({"protocol": capture, "note": "portal ScreenCast is a separate consented path"}));
                 push("virtual_pointer", if has("zwlr_virtual_pointer_manager_v1") { "available" } else { "unavailable" }, serde_json::json!({}));
                 push("virtual_keyboard", if has("zwp_virtual_keyboard_manager_v1") { "available" } else { "unavailable" }, serde_json::json!({}));
                 push("layer_shell", if has("zwlr_layer_shell_v1") { "available" } else { "unavailable" }, serde_json::json!({"note": "activity indicator requires layer-shell"}));
@@ -826,6 +827,7 @@ impl Server {
                 let has = |i: &str| d.globals.iter().any(|(_, n, _)| n == i);
                 serde_json::json!({
                     "capture_screencopy": has("zwlr_screencopy_manager_v1"),
+                    "capture_protocol": wayland::capture_protocol(has),
                     "virtual_pointer": has("zwlr_virtual_pointer_manager_v1"),
                     "virtual_keyboard": has("zwp_virtual_keyboard_manager_v1"),
                     "layer_shell": has("zwlr_layer_shell_v1"),

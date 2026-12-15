@@ -5,7 +5,7 @@ pub enum Kind { Sway, Labwc, Niri, Hyprland, River }
 
 pub const ALL: [Kind; 5] = [Kind::Sway, Kind::Labwc, Kind::Niri, Kind::Hyprland, Kind::River];
 
-const REQUIRED: [&str; 4] = ["zwlr_screencopy_manager_v1", "zwlr_virtual_pointer_manager_v1", "zwp_virtual_keyboard_manager_v1", "zxdg_output_manager_v1"];
+const REQUIRED: [&str; 3] = ["zwlr_virtual_pointer_manager_v1", "zwp_virtual_keyboard_manager_v1", "zxdg_output_manager_v1"];
 
 impl Kind {
     pub fn name(self) -> &'static str {
@@ -142,7 +142,8 @@ pub struct Protocols { pub clipboard: bool, pub indicator: bool }
 
 pub fn check_protocols(kind: Kind, globals: &[(String, String, u32)]) -> Result<Protocols, String> {
     let has = |iface: &str| globals.iter().any(|(_, i, _)| i == iface);
-    let missing: Vec<&str> = REQUIRED.into_iter().filter(|i| !has(i)).collect();
+    let mut missing: Vec<&str> = REQUIRED.into_iter().filter(|i| !has(i)).collect();
+    if crate::wayland::capture_protocol(has).is_none() { missing.push("zwlr_screencopy_manager_v1 (or ext_image_copy_capture_manager_v1 + ext_output_image_capture_source_manager_v1)"); }
     if !missing.is_empty() { return Err(format!("sandbox compositor {} lacks required Wayland globals: {}", kind.name(), missing.join(", "))); }
     Ok(Protocols { clipboard: has("ext_data_control_manager_v1") || has("zwlr_data_control_manager_v1"), indicator: has("zwlr_layer_shell_v1") })
 }
@@ -202,18 +203,21 @@ mod tests {
     #[test]
     fn protocol_check() {
         let globals = |names: &[&str]| names.iter().enumerate().map(|(i, n)| (i.to_string(), n.to_string(), 1)).collect::<Vec<_>>();
-        let p = check_protocols(Kind::Sway, &globals(&REQUIRED)).unwrap();
+        let base = [&REQUIRED[..], &["zwlr_screencopy_manager_v1"]].concat();
+        let p = check_protocols(Kind::Sway, &globals(&base)).unwrap();
         assert!(!p.clipboard && !p.indicator);
-        let mut all = REQUIRED.to_vec();
+        let mut all = base.clone();
         all.extend(["ext_data_control_manager_v1", "zwlr_layer_shell_v1"]);
         let p = check_protocols(Kind::Sway, &globals(&all)).unwrap();
         assert!(p.clipboard && p.indicator);
-        assert!(check_protocols(Kind::Sway, &globals(&[&REQUIRED[..], &["zwlr_data_control_manager_v1"]].concat())).unwrap().clipboard);
-        for missing in REQUIRED {
-            let present: Vec<&str> = REQUIRED.into_iter().filter(|i| *i != missing).collect();
+        assert!(check_protocols(Kind::Sway, &globals(&[&base[..], &["zwlr_data_control_manager_v1"]].concat())).unwrap().clipboard);
+        for missing in base.clone() {
+            let present: Vec<&str> = base.iter().copied().filter(|i| *i != missing).collect();
             let e = check_protocols(Kind::Labwc, &globals(&present)).err().unwrap();
             assert!(e.contains("labwc") && e.contains(missing), "{e}");
         }
+        assert!(check_protocols(Kind::Niri, &globals(&[&REQUIRED[..], &["ext_image_copy_capture_manager_v1", "ext_output_image_capture_source_manager_v1"]].concat())).is_ok());
+        assert!(check_protocols(Kind::Niri, &globals(&[&REQUIRED[..], &["ext_image_copy_capture_manager_v1"]].concat())).is_err());
     }
 
     #[test]

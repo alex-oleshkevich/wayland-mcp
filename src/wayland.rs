@@ -1,4 +1,4 @@
-//! Native Wayland backend: registry/output discovery and wlr-screencopy capture.
+//! Native Wayland backend: registry/output discovery and ext-image-copy-capture / wlr-screencopy capture.
 //! Each call opens a connection to the *target's* socket; no env fallback across targets.
 use crate::coords::{LogicalRect, OutputInfo};
 use std::{collections::HashMap, os::unix::net::UnixStream, path::PathBuf, sync::{Arc, Mutex}};
@@ -8,6 +8,8 @@ use wayland_client::{
     Connection, Dispatch, QueueHandle,
 };
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
+use wayland_protocols::ext::image_capture_source::v1::client::{ext_image_capture_source_v1, ext_output_image_capture_source_manager_v1};
+use wayland_protocols::ext::image_copy_capture::v1::client::{ext_image_copy_capture_frame_v1, ext_image_copy_capture_manager_v1, ext_image_copy_capture_session_v1};
 use wayland_protocols_wlr::screencopy::v1::client::{zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1};
 
 #[derive(Clone, Debug)]
@@ -114,7 +116,18 @@ pub fn discover(spec: &TargetSpec) -> Result<Discovery, String> {
 
 // ---------- screencopy ----------
 #[derive(Default)]
-struct CapState { buffer_info: Option<(u32, u32, u32, u32)>, ready: bool, failed: bool, y_invert: bool }
+struct CapState { buffer_info: Option<(u32, u32, u32, u32)>, ready: bool, failed: bool, y_invert: bool, ext_size: Option<(u32, u32)>, ext_formats: Vec<u32>, ext_done: bool }
+
+pub const EXT_CAPTURE: &str = "ext-image-copy-capture-v1";
+pub const WLR_CAPTURE: &str = "wlr-screencopy-unstable-v1";
+
+pub fn capture_protocol(has: impl Fn(&str) -> bool) -> Option<&'static str> {
+    if has("ext_image_copy_capture_manager_v1") && has("ext_output_image_capture_source_manager_v1") { Some(EXT_CAPTURE) }
+    else if has("zwlr_screencopy_manager_v1") { Some(WLR_CAPTURE) }
+    else { None }
+}
+
+const RGBA_SOURCE_FORMATS: [u32; 4] = [0, 1, 0x34324241, 0x34324258];
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for CapState {
     fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
 }
@@ -139,11 +152,35 @@ wayland_client::delegate_noop!(CapState: ignore wl_shm::WlShm);
 wayland_client::delegate_noop!(CapState: ignore wl_shm_pool::WlShmPool);
 wayland_client::delegate_noop!(CapState: ignore wayland_client::protocol::wl_buffer::WlBuffer);
 wayland_client::delegate_noop!(CapState: ignore zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1);
+wayland_client::delegate_noop!(CapState: ignore ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1);
+wayland_client::delegate_noop!(CapState: ignore ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1);
+wayland_client::delegate_noop!(CapState: ignore ext_image_capture_source_v1::ExtImageCaptureSourceV1);
+impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, ()> for CapState {
+    fn event(state: &mut Self, _: &ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, event: ext_image_copy_capture_session_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            ext_image_copy_capture_session_v1::Event::BufferSize { width, height } => state.ext_size = Some((width, height)),
+            ext_image_copy_capture_session_v1::Event::ShmFormat { format: wayland_client::WEnum::Value(f) } => state.ext_formats.push(f as u32),
+            ext_image_copy_capture_session_v1::Event::Done => state.ext_done = true,
+            ext_image_copy_capture_session_v1::Event::Stopped => state.failed = true,
+            _ => {}
+        }
+    }
+}
+impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, ()> for CapState {
+    fn event(state: &mut Self, _: &ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, event: ext_image_copy_capture_frame_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            ext_image_copy_capture_frame_v1::Event::Ready => state.ready = true,
+            ext_image_copy_capture_frame_v1::Event::Failed { .. } => state.failed = true,
+            _ => {}
+        }
+    }
+}
 
 pub struct Captured { pub rgba: Vec<u8>, pub width: u32, pub height: u32, pub output: OutputInfo, pub cursor_composited: bool }
 
 pub fn capture_output(spec: &TargetSpec, output_name: Option<&str>) -> Result<Captured, String> { capture_output_cursor(spec, output_name, false) }
-pub fn capture_output_cursor(spec: &TargetSpec, output_name: Option<&str>, cursor: bool) -> Result<Captured, String> {
+pub fn capture_output_cursor(spec: &TargetSpec, output_name: Option<&str>, cursor: bool) -> Result<Captured, String> { capture_output_via(spec, output_name, cursor, false) }
+fn capture_output_via(spec: &TargetSpec, output_name: Option<&str>, cursor: bool, force_wlr: bool) -> Result<Captured, String> {
     let disc = discover(spec)?;
     let output = match output_name {
         Some(n) => disc.outputs.iter().find(|o| o.name == n).cloned().ok_or_else(|| format!("output {n} not found; available: {:?}", disc.outputs.iter().map(|o| &o.name).collect::<Vec<_>>()))?,
@@ -160,12 +197,34 @@ pub fn capture_output_cursor(spec: &TargetSpec, output_name: Option<&str>, curso
     let advertised = globals.contents().clone_list().iter().find(|g| g.name == out_global).map(|g| g.version).unwrap_or(1);
     let wl_out: wl_output::WlOutput = globals.registry().bind(out_global, advertised.min(4), &qh, ());
     let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).map_err(|_| "wl_shm not advertised; screencopy capture unsupported on this target".to_string())?;
-    let mgr: zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1 = globals.bind(&qh, 1..=3, ())
-        .map_err(|_| "zwlr_screencopy_manager_v1 not advertised; native capture unsupported on this target (portal capture is a separate, consented path)".to_string())?;
-    let frame = mgr.capture_output(if cursor { 1 } else { 0 }, &wl_out, &qh, ());
-    queue.roundtrip(&mut state).map_err(|e| format!("capture roundtrip: {e}"))?;
-    let (format, width, height, stride) = state.buffer_info.ok_or("compositor sent no screencopy buffer info (failed or unsupported)")?;
-    if state.failed { return Err("screencopy frame failed".into()); }
+    let use_ext = !force_wlr && capture_protocol(|i| globals.contents().with_list(|l| l.iter().any(|g| g.interface == i))) == Some(EXT_CAPTURE);
+    let mut wlr_frame = None;
+    let mut ext_session = None;
+    let (format, width, height, stride) = if use_ext {
+        let sources: ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1 = globals.bind(&qh, 1..=1, ()).map_err(|e| format!("bind ext output capture source: {e}"))?;
+        let mgr: ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1 = globals.bind(&qh, 1..=1, ()).map_err(|e| format!("bind ext image copy capture: {e}"))?;
+        let source = sources.create_source(&wl_out, &qh, ());
+        let options = if cursor { ext_image_copy_capture_manager_v1::Options::PaintCursors } else { ext_image_copy_capture_manager_v1::Options::empty() };
+        ext_session = Some(mgr.create_session(&source, options, &qh, ()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !state.ext_done && !state.failed {
+            if std::time::Instant::now() >= deadline { return Err("ext capture session sent no buffer constraints within 2 s".into()); }
+            queue.roundtrip(&mut state).map_err(|e| format!("capture session roundtrip: {e}"))?;
+            if !state.ext_done { std::thread::sleep(std::time::Duration::from_millis(10)); }
+        }
+        if state.failed { return Err("ext capture session stopped".into()); }
+        let (w, h) = state.ext_size.ok_or("compositor sent no ext capture buffer size")?;
+        let f = RGBA_SOURCE_FORMATS.into_iter().find(|f| state.ext_formats.contains(f)).ok_or_else(|| format!("no supported shm format among {:x?}", state.ext_formats))?;
+        (f, w, h, w * 4)
+    } else {
+        let mgr: zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1 = globals.bind(&qh, 1..=3, ())
+            .map_err(|_| "neither ext-image-copy-capture nor zwlr_screencopy_manager_v1 advertised; native capture unsupported on this target (portal capture is a separate, consented path)".to_string())?;
+        wlr_frame = Some(mgr.capture_output(if cursor { 1 } else { 0 }, &wl_out, &qh, ()));
+        queue.roundtrip(&mut state).map_err(|e| format!("capture roundtrip: {e}"))?;
+        let info = state.buffer_info.ok_or("compositor sent no screencopy buffer info (failed or unsupported)")?;
+        if state.failed { return Err("screencopy frame failed".into()); }
+        info
+    };
     let size = (stride as usize).checked_mul(height as usize).ok_or("capture size overflow")?;
     if size > 512 * 1024 * 1024 { return Err(format!("capture too large: {size} bytes")); }
     // memfd-backed shm
@@ -179,7 +238,13 @@ pub fn capture_output_cursor(spec: &TargetSpec, output_name: Option<&str>, curso
     let pool = shm.create_pool(file.as_fd(), size as i32, &qh, ());
     let fmt = wl_shm::Format::try_from(format).unwrap_or(wl_shm::Format::Argb8888);
     let buffer = pool.create_buffer(0, width as i32, height as i32, stride as i32, fmt, &qh, ());
-    frame.copy(&buffer);
+    if let Some(frame) = &wlr_frame { frame.copy(&buffer); }
+    if let Some(session) = &ext_session {
+        let frame = session.create_frame(&qh, ());
+        frame.attach_buffer(&buffer);
+        frame.damage_buffer(0, 0, width as i32, height as i32);
+        frame.capture();
+    }
     queue.flush().map_err(|e| format!("frame flush: {e}"))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while !state.ready && !state.failed {
@@ -261,3 +326,39 @@ fn convert_to_rgba(raw: &[u8], w: u32, h: u32, stride: u32, format: u32) -> Resu
 }
 
 pub type Shared<T> = Arc<Mutex<T>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ext_capture_needs_both_globals_and_wins_over_wlr() {
+        let pick = |g: &[&str]| capture_protocol(|i| g.contains(&i));
+        let ext = ["ext_image_copy_capture_manager_v1", "ext_output_image_capture_source_manager_v1"];
+        assert_eq!(pick(&ext), Some(EXT_CAPTURE));
+        assert_eq!(pick(&[&ext[..], &["zwlr_screencopy_manager_v1"]].concat()), Some(EXT_CAPTURE));
+        assert_eq!(pick(&[ext[0], "zwlr_screencopy_manager_v1"]), Some(WLR_CAPTURE));
+        assert_eq!(pick(&[ext[1]]), None);
+        assert_eq!(pick(&[]), None);
+    }
+
+    #[test]
+    #[ignore = "live: set WAYLAND_MCP_PARITY_SOCKET (and optionally WAYLAND_MCP_PARITY_OUTPUT)"]
+    fn live_ext_matches_wlr() {
+        let socket = std::env::var("WAYLAND_MCP_PARITY_SOCKET").unwrap();
+        let output = std::env::var("WAYLAND_MCP_PARITY_OUTPUT").ok();
+        let spec = TargetSpec { id: "parity".into(), socket: socket.into(), session_bus: None, kind: "parity".into() };
+        let diff = |a: &Captured, b: &Captured| (a.rgba.iter().zip(&b.rgba).filter(|(x, y)| x != y).count(), a.rgba.iter().zip(&b.rgba).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0));
+        let timed = |cursor, force_wlr| { let t = std::time::Instant::now(); let c = capture_output_via(&spec, output.as_deref(), cursor, force_wlr).unwrap(); (c, t.elapsed().as_millis()) };
+        for cursor in [false, true] {
+            let (ext, ext_ms) = timed(cursor, false);
+            let (wlr, wlr_ms) = timed(cursor, true);
+            let (ext2, _) = timed(cursor, false);
+            assert_eq!((ext.width, ext.height), (wlr.width, wlr.height));
+            eprintln!("PARITY output={} cursor={cursor} size={}x{} ext_vs_wlr={:?} ext_vs_ext_again={:?} ext_ms={ext_ms} wlr_ms={wlr_ms}", ext.output.name, ext.width, ext.height, diff(&ext, &wlr), diff(&ext, &ext2));
+        }
+        let (on, _) = timed(true, false);
+        let (off, _) = timed(false, false);
+        eprintln!("PARITY ext cursor_on_vs_off={:?}", diff(&on, &off));
+    }
+}
