@@ -175,14 +175,22 @@ pub fn capture_output_cursor(spec: &TargetSpec, output_name: Option<&str>, curso
     // Wrap immediately so every error path below closes the fd.
     let file = unsafe { std::fs::File::from_raw_fd(fd) };
     if unsafe { libc::ftruncate(fd, size as libc::off_t) } != 0 { return Err("ftruncate capture shm failed".into()); }
-    use std::os::fd::AsFd;
+    use std::os::fd::{AsFd, AsRawFd};
     let pool = shm.create_pool(file.as_fd(), size as i32, &qh, ());
     let fmt = wl_shm::Format::try_from(format).unwrap_or(wl_shm::Format::Argb8888);
     let buffer = pool.create_buffer(0, width as i32, height as i32, stride as i32, fmt, &qh, ());
     frame.copy(&buffer);
-    for _ in 0..100 {
-        queue.roundtrip(&mut state).map_err(|e| format!("frame roundtrip: {e}"))?;
+    queue.flush().map_err(|e| format!("frame flush: {e}"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !state.ready && !state.failed {
+        queue.dispatch_pending(&mut state).map_err(|e| format!("frame dispatch: {e}"))?;
         if state.ready || state.failed { break; }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() { break; }
+        let Some(guard) = queue.prepare_read() else { continue };
+        let mut pfd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let n = unsafe { libc::poll(&mut pfd, 1, left.as_millis().min(i32::MAX as u128) as i32) };
+        if n > 0 { guard.read().map_err(|e| format!("frame read: {e}"))?; }
     }
     if state.failed { return Err("screencopy copy failed".into()); }
     if !state.ready { return Err("screencopy timed out waiting for ready".into()); }
