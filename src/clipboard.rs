@@ -15,12 +15,35 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Instantiate the data-control backend for one protocol family. wlr and ext data-control have
 /// identical manager/device/offer/source requests and events and differ only in type names.
+pub(crate) fn write_deadline(file: &mut std::fs::File, mut bytes: &[u8], limit: Duration) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    unsafe { libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK) };
+    let deadline = Instant::now() + limit;
+    while !bytes.is_empty() {
+        let n = unsafe { libc::write(fd, bytes.as_ptr() as *const _, bytes.len()) };
+        if n >= 0 { bytes = &bytes[n as usize..]; continue; }
+        let err = std::io::Error::last_os_error();
+        match err.kind() {
+            std::io::ErrorKind::Interrupted => continue,
+            std::io::ErrorKind::WouldBlock => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() { return Err("clipboard reader timed out".into()); }
+                let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                unsafe { libc::poll(&mut pfd, 1, left.as_millis().min(i32::MAX as u128) as i32) };
+            }
+            _ => return Err(err.to_string()),
+        }
+    }
+    Ok(())
+}
+
 macro_rules! data_control_backend {
     ($modname:ident, $name:literal, $ver:expr, $path:path, $dev:ident :: $Dev:ident, $off:ident :: $Off:ident, $src:ident :: $Src:ident, $mgr:ident :: $Mgr:ident) => {
 pub(crate) mod $modname {
     use crate::clipboard::{Cmd, Stats, MAX_PRESERVE_BYTES, READ_TIMEOUT};
     use crate::wayland::{connect, TargetSpec};
-    use std::{io::{Read, Write}, os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd}, sync::{atomic::Ordering, mpsc, Arc, Mutex}, time::Instant};
+    use std::{io::Read, os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd}, sync::{atomic::Ordering, mpsc, Arc, Mutex}, time::Instant};
     use wayland_client::{globals::{registry_queue_init, GlobalListContents}, protocol::{wl_registry, wl_seat}, Connection, Dispatch, Proxy, QueueHandle};
     use $path::{$dev, $mgr, $off, $src};
 
@@ -80,7 +103,7 @@ impl Dispatch<$src::$Src, SourceData> for ClipState {
                 let fd = fd.into_raw_fd();
                 let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
                 let stats = data.stats.clone();
-                std::thread::spawn(move || { let _ = file.write_all(&bytes); drop(file); stats.done.fetch_add(1, Ordering::SeqCst); });
+                std::thread::spawn(move || { let _ = crate::clipboard::write_deadline(&mut file, &bytes, std::time::Duration::from_secs(5)); drop(file); stats.done.fetch_add(1, Ordering::SeqCst); });
             } else {
                 data.stats.done.fetch_add(1, Ordering::SeqCst); // nothing to serve for this MIME; request is handled
             }
@@ -374,5 +397,21 @@ impl ClipboardHandle {
             out.push((mime, bytes));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    #[test]
+    fn stalled_reader_times_out() {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let mut w = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        let r = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let t = std::time::Instant::now();
+        let res = super::write_deadline(&mut w, &vec![0u8; 1 << 20], std::time::Duration::from_millis(200));
+        assert!(res.is_err() && t.elapsed().as_millis() < 2000);
+        drop(r);
     }
 }
