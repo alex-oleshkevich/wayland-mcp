@@ -46,21 +46,21 @@ pub fn replay_gap_ms(prev_at: Option<u64>, at: Option<u64>, spent_prev_ms: u64, 
     match (prev_at, at) { (Some(a), Some(b)) => b.saturating_sub(a).saturating_sub(spent_prev_ms).min(max_gap_ms), _ => 0 }
 }
 pub fn encode_image(img: &RgbaImage, format: &str, max_dimension: Option<u32>) -> Result<(Vec<u8>, String, RgbaImage), String> {
-    let mut img = img.clone();
-    if let Some(maxd) = max_dimension {
-        if maxd > 0 && (img.width() > maxd || img.height() > maxd) {
+    let img = match max_dimension {
+        Some(maxd) if maxd > 0 && (img.width() > maxd || img.height() > maxd) => {
             // Aspect-preserving: scale so the larger dimension becomes maxd.
             let scale = maxd as f64 / img.width().max(img.height()) as f64;
             let nw = ((img.width() as f64 * scale).round() as u32).max(1);
             let nh = ((img.height() as f64 * scale).round() as u32).max(1);
-            img = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle);
+            image::imageops::resize(img, nw, nh, image::imageops::FilterType::Triangle)
         }
-    }
+        _ => img.clone(),
+    };
     let (fmt, mime) = if format.eq_ignore_ascii_case("jpeg") || format.eq_ignore_ascii_case("jpg") { (ImageFormat::Jpeg, "image/jpeg") } else { (ImageFormat::Png, "image/png") };
     let mut buf = Vec::new();
     if fmt == ImageFormat::Jpeg {
         // JPEG has no alpha channel; encode from an RGB conversion (stored shot stays RGBA).
-        image::DynamicImage::ImageRgba8(img.clone()).to_rgb8().write_to(&mut Cursor::new(&mut buf), fmt).map_err(|e| format!("encode image: {e}"))?;
+        image::buffer::ConvertBuffer::<image::RgbImage>::convert(&img).write_to(&mut Cursor::new(&mut buf), fmt).map_err(|e| format!("encode image: {e}"))?;
     } else {
         img.write_to(&mut Cursor::new(&mut buf), fmt).map_err(|e| format!("encode image: {e}"))?;
     }
@@ -276,22 +276,9 @@ impl Server {
     pub fn active_target(&self, explicit: Option<&str>) -> Result<crate::wayland::TargetSpec, ErrorData> {
         self.session.lock().unwrap().target(explicit).map_err(err)
     }
-    /// Window/focus metadata via the target compositor's IPC where exposed (niri).
-    /// Returns None with no fabrication on compositors without such an interface.
-    pub fn niri_ipc(&self, target: &crate::wayland::TargetSpec, query: &str) -> Option<serde_json::Value> {
-        let dir = target.socket.parent()?;
-        // Several niri.*.sock files can exist (stale ones from dead compositors);
-        // try each until one answers.
-        for e in std::fs::read_dir(dir).ok()?.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if !(name.starts_with("niri.") && name.ends_with(".sock")) { continue; }
-            if let Ok(out) = std::process::Command::new("niri").args(["msg", "--json", query]).env("NIRI_SOCKET", e.path()).output() {
-                if out.status.success() {
-                    if let Ok(v) = serde_json::from_slice(&out.stdout) { return Some(v); }
-                }
-            }
-        }
-        None
+    pub fn target_compositor(&self, target: &crate::wayland::TargetSpec) -> Option<crate::compositor::Kind> {
+        if target.id == "host" { return crate::compositor::detect_host(|k| std::env::var(k).ok()); }
+        self.sandboxes.lock().unwrap().get(&target.id).map(|sb| sb.compositor)
     }
     pub fn layout(&self, target: &crate::wayland::TargetSpec) -> Result<(Vec<crate::coords::OutputInfo>, (u32, u32), (i32, i32)), ErrorData> {
         let disc = wayland::discover(target).map_err(err)?;
@@ -360,8 +347,10 @@ impl Server {
         if let Some(last) = delays.iter().max() { tokio::time::sleep(std::time::Duration::from_millis((*last).min(5000))).await; }
         let observed = async {
             let target = self.active_target(target_id.as_deref())?;
-            let (transform, img) = self.fresh_capture(&target, None).await?;
-            let (bytes, mime, _) = encode_image(&img, "png", obs.max_dimension.or(Some(1024))).map_err(err)?;
+            let (mut transform, img) = self.capture_image(&target, None).await?;
+            let (bytes, mime, display_img) = encode_image(&img, "png", obs.max_dimension.or(Some(1024))).map_err(err)?;
+            transform.image_width = display_img.width(); transform.image_height = display_img.height();
+            let transform = { let mut s = self.session.lock().unwrap(); s.store_shot(transform, Arc::new(display_img)) };
             Ok::<(String, CallToolResult), ErrorData>((transform.shot_id.clone(), CallToolResult::success(vec![ContentBlock::image(STANDARD.encode(&bytes), mime), ContentBlock::text(serde_json::to_string_pretty(&serde_json::json!({"shot_id": transform.shot_id, "target": transform.target_id})).unwrap())])))
         }.await;
         match observed {
@@ -382,9 +371,18 @@ impl Server {
     pub fn shot_image(&self, shot_id: &str) -> Result<(crate::coords::ShotTransform, Arc<RgbaImage>), ErrorData> {
         let s = self.session.lock().unwrap();
         let shot = s.get_shot(shot_id).map_err(err)?;
-        Ok((shot.transform.clone(), shot.image.clone()))
+        let image = shot.image.clone().ok_or_else(|| err(format!("pixels of screenshot '{shot_id}' were evicted (newer shots fill the {} MiB pixel budget); its coordinates still resolve, but capture a new screenshot for OCR/diff", crate::state::MAX_SHOT_BYTES >> 20)))?;
+        Ok((shot.transform.clone(), image))
     }
     pub async fn fresh_capture(&self, target: &crate::wayland::TargetSpec, output: Option<String>) -> Result<(crate::coords::ShotTransform, Arc<RgbaImage>), ErrorData> {
+        let (transform, img) = self.capture_image(target, output).await?;
+        let img = Arc::new(img);
+        Ok((self.store_capture(transform, img.clone()), img))
+    }
+    fn store_capture(&self, transform: crate::coords::ShotTransform, img: Arc<RgbaImage>) -> crate::coords::ShotTransform {
+        self.session.lock().unwrap().store_shot(transform, img)
+    }
+    async fn capture_image(&self, target: &crate::wayland::TargetSpec, output: Option<String>) -> Result<(crate::coords::ShotTransform, RgbaImage), ErrorData> {
         self.indicator_hide();
         // Sync the layout generation with this capture so later layout checks
         // compare against the layout the shot was actually taken in.
@@ -393,8 +391,7 @@ impl Server {
         let img = RgbaImage::from_raw(cap.width, cap.height, cap.rgba).ok_or_else(|| err("capture buffer size mismatch"))?;
         let transform = crate::coords::ShotTransform { shot_id: String::new(), target_id: target.id.clone(), output: cap.output.name.clone(),
             image_width: img.width(), image_height: img.height(), crop_logical: cap.output.logical, crop_exact: None, layout_generation: 0, captured_at_ms: now_ms() };
-        let stored = { let mut s = self.session.lock().unwrap(); s.store_shot(transform, img.clone()) };
-        Ok((stored, Arc::new(img)))
+        Ok((transform, img))
     }
     /// Portal touch routing: Some only when the portal path is explicitly enabled
     /// for a non-sandbox target. Returns (handle, stream node, stream-local x, y).
@@ -587,7 +584,12 @@ impl Server {
         if !crate::config::get().indicator { return; }
         // A recording that asked for no indicator (include_indicator:false)
         // must not have one drawn into its frames.
-        if !self.record_no_indicator.lock().unwrap().is_empty() { return; }
+        {
+            let mut quiet = self.record_no_indicator.lock().unwrap();
+            let recs = self.recordings.lock().unwrap();
+            quiet.retain(|id| recs.get(id).and_then(|r| r.handle.as_ref()).is_some_and(|h| !h.is_finished()));
+            if !quiet.is_empty() { return; }
+        }
         let Ok(target) = self.active_target(target_id) else { return };
         let mut slot = self.indicator.lock().unwrap();
         if slot.as_ref().map(|h| &h.target_id) != Some(&target.id) {
@@ -757,14 +759,15 @@ impl Server {
             }
             Err(e) => push("registry", "error", serde_json::json!({"error": e})),
         }
-        // Look the binaries up on PATH directly: `which` is not installed everywhere.
-        let path_var = std::env::var_os("PATH").unwrap_or_default();
-        for bin in ["niri", "ffmpeg", "ffprobe"] {
-            let found = std::env::split_paths(&path_var).map(|d| d.join(bin)).find(|p| {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            });
-            let used_for = match bin { "niri" => "sandbox targets", "ffmpeg" => "record_start", _ => "recording checks" };
+        let compositors: Vec<_> = crate::compositor::ALL.iter().map(|k| serde_json::json!({"name": k.name(), "path": crate::compositor::on_path(k.binary())})).collect();
+        let chosen = crate::compositor::select(crate::config::get().sandbox_compositor, crate::compositor::detect_host(|k| std::env::var(k).ok()), crate::compositor::installed);
+        match chosen {
+            Ok((k, reason)) => push("sandbox_compositor", "available", serde_json::json!({"chosen": k.name(), "reason": reason, "compositors": compositors})),
+            Err(e) => push("sandbox_compositor", "missing", serde_json::json!({"error": e, "compositors": compositors})),
+        }
+        for bin in ["ffmpeg", "ffprobe"] {
+            let found = crate::compositor::on_path(bin);
+            let used_for = if bin == "ffmpeg" { "record_start" } else { "recording checks" };
             match found {
                 Some(p) => push(bin, "available", serde_json::json!({"path": p})),
                 None => push(bin, "missing", serde_json::json!({"needed_for": used_for})),
@@ -832,7 +835,10 @@ impl Server {
         };
         let target_for_ipc = { self.session.lock().unwrap().target(None).ok() };
         let (windows, focused) = match &target_for_ipc {
-            Some(t) => (self.niri_ipc(t, "windows"), self.niri_ipc(t, "focused-window")),
+            Some(t) => match (self.target_compositor(t), t.socket.parent()) {
+                (Some(k), Some(rt)) => (crate::compositor::windows(k, rt), crate::compositor::focused_window(k, rt)),
+                _ => (None, None),
+            },
             None => (None, None),
         };
         Ok(json_result(&serde_json::json!({"target": target_id, "layout_generation": generation, "outputs": outputs, "capabilities": caps, "windows": windows, "focused_window": focused, "windows_note": if windows.is_none() { "window/focus metadata not exposed by this compositor (null, not fabricated)" } else { "via compositor IPC" }})))
@@ -877,10 +883,8 @@ impl Server {
             }
             // Edge-based mapping: a W-logical-unit crop spans W * (image/logical) pixels.
             full.logical_to_pixel(c.x as f64, c.y as f64).map_err(err)?;
-            let px = (((c.x - full.crop_logical.x) as f64) / full.crop_logical.width as f64 * img.width() as f64).round().max(0.0) as u32;
-            let py = (((c.y - full.crop_logical.y) as f64) / full.crop_logical.height as f64 * img.height() as f64).round().max(0.0) as u32;
-            let pw = ((c.width as f64) / full.crop_logical.width as f64 * img.width() as f64).round().max(1.0) as u32;
-            let ph = ((c.height as f64) / full.crop_logical.height as f64 * img.height() as f64).round().max(1.0) as u32;
+            let (px, pw) = crop_span((c.x - full.crop_logical.x) as f64, c.width as f64, full.crop_logical.width as f64, img.width());
+            let (py, ph) = crop_span((c.y - full.crop_logical.y) as f64, c.height as f64, full.crop_logical.height as f64, img.height());
             // u64 math: px+pw can overflow u32 for extreme crop values.
             if px as u64 + pw as u64 > img.width() as u64 || py as u64 + ph as u64 > img.height() as u64 { return Err(err("crop exceeds captured output")); }
             transform = full.cropped(String::new(), px, py, pw, ph).map_err(err)?;
@@ -893,7 +897,7 @@ impl Server {
         transform.image_width = display_img.width(); transform.image_height = display_img.height();
         let stored = {
             let mut s = self.session.lock().unwrap();
-            s.store_shot(transform, display_img.clone())
+            s.store_shot(transform, Arc::new(display_img.clone()))
         };
         let returned = stored.clone();
         let mut out_img = display_img;
@@ -1166,9 +1170,10 @@ impl Server {
     #[tool(description = "Release every button/key/touch contact this server holds on the active target. Does not touch the user's physical input.", annotations(destructive_hint = true))]
     async fn release_all(&self, Parameters(p): Parameters<TargetOptParams>) -> Result<CallToolResult, ErrorData> {
         let target = self.active_target(p.target.as_deref())?;
-        let released = {
-            let map = self.inputs.lock().unwrap();
-            match map.get(&target.id) { Some(dev) => dev.lock().unwrap().release_all().map_err(err)?, None => serde_json::json!({"buttons": [], "keys": [], "note": "no input device had been created for this target"}) }
+        let dev = self.inputs.lock().unwrap().get(&target.id).cloned();
+        let released = match dev {
+            Some(dev) => tokio::task::spawn_blocking(move || dev.lock().unwrap().release_all()).await.map_err(|e| err(e.to_string()))?.map_err(err)?,
+            None => serde_json::json!({"buttons": [], "keys": [], "note": "no input device had been created for this target"}),
         };
         Ok(json_result(&serde_json::json!({"released": released, "target": target.id})))
     }
@@ -1244,23 +1249,35 @@ impl Server {
         let disappear = match p.mode.as_deref().unwrap_or("appear") { "appear" => false, "disappear" => true, other => return Err(err(format!("unknown wait_for_text mode '{other}' (use 'appear' or 'disappear')"))) };
         let matcher = TextMatcher::new(&p.query, false, p.case_insensitive == Some(true)).map_err(err)?;
         let timeout = p.timeout_ms.unwrap_or(10_000).min(60_000);
-        let poll = p.poll_ms.unwrap_or(500).max(100);
+        let poll = p.poll_ms.unwrap_or(500);
         let target = self.active_target(None)?;
         let started = std::time::Instant::now();
         let mut first = true;
         loop {
-            let (t, _) = self.fresh_capture(&target, None).await?;
-            let last_shot = t.shot_id.clone();
-            let (_, words) = self.ocr_words(&last_shot, p.download_models.unwrap_or(false)).await?;
+            let (t, img) = self.capture_image(&target, None).await?;
+            let img = Arc::new(img);
+            let ocr_img = img.clone();
+            let download = p.download_models.unwrap_or(false);
+            let words = tokio::task::spawn_blocking(move || crate::ocr::run_ocr(&ocr_img, download)).await.map_err(|e| err(e.to_string()))?.map_err(err)?;
             let found = words.iter().any(|w| matcher.is_match(&w.text));
-            if disappear && first && !found && p.allow_absent_at_start != Some(true) {
-                return Ok(json_result(&serde_json::json!({"satisfied": false, "reason": "not_present_at_start", "query": p.query, "shot_id": last_shot, "elapsed_ms": started.elapsed().as_millis(), "note": "the text was not on screen at the first capture (typo, OCR miss, or already gone); pass allow_absent_at_start:true to treat that as success"})));
-            }
+            let early = disappear && first && !found && p.allow_absent_at_start != Some(true);
             first = false;
-            let satisfied = if disappear { !found } else { found };
-            if satisfied { return Ok(json_result(&serde_json::json!({"satisfied": true, "query": p.query, "shot_id": last_shot, "elapsed_ms": started.elapsed().as_millis()}))); }
-            if started.elapsed().as_millis() as u64 >= timeout { return Ok(json_result(&serde_json::json!({"satisfied": false, "query": p.query, "shot_id": last_shot, "elapsed_ms": started.elapsed().as_millis(), "note": "timeout is a normal result, not an observation failure"}))); }
-            tokio::time::sleep(std::time::Duration::from_millis(poll)).await;
+            let satisfied = !early && (if disappear { !found } else { found });
+            let elapsed = started.elapsed().as_millis();
+            let timed_out = elapsed as u64 >= timeout;
+            if !(early || satisfied || timed_out) {
+                tokio::time::sleep(poll_wait(poll, 100, timeout, elapsed as u64)).await;
+                continue;
+            }
+            let shot_id = self.store_capture(t, img).shot_id;
+            let body = if early {
+                serde_json::json!({"satisfied": false, "reason": "not_present_at_start", "query": p.query, "shot_id": shot_id, "elapsed_ms": elapsed, "note": "the text was not on screen at the first capture (typo, OCR miss, or already gone); pass allow_absent_at_start:true to treat that as success"})
+            } else if satisfied {
+                serde_json::json!({"satisfied": true, "query": p.query, "shot_id": shot_id, "elapsed_ms": elapsed})
+            } else {
+                serde_json::json!({"satisfied": false, "query": p.query, "shot_id": shot_id, "elapsed_ms": elapsed, "note": "timeout is a normal result, not an observation failure"})
+            };
+            return Ok(json_result(&body));
         }
     }
 
@@ -1354,28 +1371,30 @@ impl Server {
     async fn wait_screen(&self, Parameters(p): Parameters<WaitScreenParams>) -> Result<CallToolResult, ErrorData> {
         let target = self.active_target(None)?;
         let timeout = p.timeout_ms.unwrap_or(10_000).min(60_000);
-        let poll = p.poll_ms.unwrap_or(250).max(50);
+        let poll = p.poll_ms.unwrap_or(250);
         let threshold = p.threshold.unwrap_or(8);
         let mode = p.mode.as_deref().unwrap_or("change");
         let started = std::time::Instant::now();
-        let (_, mut prev) = self.fresh_capture(&target, p.output.clone()).await?;
+        let (_, mut prev) = self.capture_image(&target, p.output.clone()).await?;
         let mut stable_since = std::time::Instant::now();
         loop {
-            tokio::time::sleep(std::time::Duration::from_millis(poll)).await;
-            let (t, img) = self.fresh_capture(&target, p.output.clone()).await?;
+            tokio::time::sleep(poll_wait(poll, 50, timeout, started.elapsed().as_millis() as u64)).await;
+            let (t, img) = self.capture_image(&target, p.output.clone()).await?;
             let d = crate::media::diff_images(&prev, &img, threshold, &[]);
             let changed = d.changed_ratio > 0.0005;
-            if mode == "change" && changed {
-                return Ok(json_result(&serde_json::json!({"satisfied": true, "mode": mode, "shot_id": t.shot_id, "changed_ratio": d.changed_ratio, "elapsed_ms": started.elapsed().as_millis()})));
+            let elapsed = started.elapsed().as_millis();
+            let body = if mode == "change" && changed {
+                Some(serde_json::json!({"satisfied": true, "mode": mode, "changed_ratio": d.changed_ratio, "elapsed_ms": elapsed}))
+            } else if mode == "stable" && !changed && stable_since.elapsed().as_millis() as u64 >= p.stable_ms.unwrap_or(1000) {
+                Some(serde_json::json!({"satisfied": true, "mode": mode, "stable_ms": stable_since.elapsed().as_millis(), "elapsed_ms": elapsed, "note": "sampling still frames cannot prove absence of between-sample flicker"}))
+            } else if elapsed as u64 >= timeout {
+                Some(serde_json::json!({"satisfied": false, "mode": mode, "elapsed_ms": elapsed, "last_changed_ratio": d.changed_ratio}))
+            } else { None };
+            if let Some(mut body) = body {
+                body["shot_id"] = self.store_capture(t, Arc::new(img)).shot_id.into();
+                return Ok(json_result(&body));
             }
-            if mode == "stable" {
-                if changed { stable_since = std::time::Instant::now(); } else if stable_since.elapsed().as_millis() as u64 >= p.stable_ms.unwrap_or(1000) {
-                    return Ok(json_result(&serde_json::json!({"satisfied": true, "mode": mode, "shot_id": t.shot_id, "stable_ms": stable_since.elapsed().as_millis(), "elapsed_ms": started.elapsed().as_millis(), "note": "sampling still frames cannot prove absence of between-sample flicker"})));
-                }
-            }
-            if started.elapsed().as_millis() as u64 >= timeout {
-                return Ok(json_result(&serde_json::json!({"satisfied": false, "mode": mode, "shot_id": t.shot_id, "elapsed_ms": started.elapsed().as_millis(), "last_changed_ratio": d.changed_ratio})));
-            }
+            if mode == "stable" && changed { stable_since = std::time::Instant::now(); }
             prev = img;
         }
     }
@@ -1385,23 +1404,24 @@ impl Server {
     async fn frame_probe(&self, Parameters(p): Parameters<FrameProbeParams>) -> Result<CallToolResult, ErrorData> {
         let target = self.active_target(None)?;
         let duration = p.duration_ms.unwrap_or(2000).min(30_000);
-        let interval = p.interval_ms.unwrap_or(200).max(50);
+        let interval = p.interval_ms.unwrap_or(200);
         let threshold = p.threshold.unwrap_or(8);
         let started = std::time::Instant::now();
         let mut samples = Vec::new();
-        let mut prev: Option<Arc<RgbaImage>> = None;
+        let mut prev: Option<(crate::coords::ShotTransform, RgbaImage)> = None;
         while (started.elapsed().as_millis() as u64) < duration {
-            let (t, img) = self.fresh_capture(&target, p.output.clone()).await?;
-            let changed_ratio = prev.as_ref().map(|pv| crate::media::diff_images(pv, &img, threshold, &[]).changed_ratio);
-            samples.push(serde_json::json!({"shot_id": t.shot_id, "at_ms": started.elapsed().as_millis(), "changed_ratio_vs_prev": changed_ratio}));
-            prev = Some(img);
-            tokio::time::sleep(std::time::Duration::from_millis(interval)).await;
+            let (t, img) = self.capture_image(&target, p.output.clone()).await?;
+            let changed_ratio = prev.as_ref().map(|(_, pv)| crate::media::diff_images(pv, &img, threshold, &[]).changed_ratio);
+            samples.push(serde_json::json!({"at_ms": started.elapsed().as_millis(), "changed_ratio_vs_prev": changed_ratio}));
+            prev = Some((t, img));
+            tokio::time::sleep(poll_wait(interval, 50, duration, started.elapsed().as_millis() as u64)).await;
         }
+        let last_shot_id = prev.map(|(t, img)| self.store_capture(t, Arc::new(img)).shot_id);
         let elapsed = started.elapsed().as_secs_f64();
         let rate = if elapsed > 0.0 { samples.len() as f64 / elapsed } else { 0.0 };
         let changes: Vec<f64> = samples.iter().filter_map(|s| s["changed_ratio_vs_prev"].as_f64()).collect();
         let pattern = if changes.iter().all(|c| *c <= 0.0005) { "still" } else if changes.iter().all(|c| *c > 0.0005) { "continuing-change" } else { "intermittent-change" };
-        Ok(json_result(&serde_json::json!({"samples": samples, "achieved_sampling_hz": rate, "pattern": pattern, "note": "descriptive observation of sampled frames; not an FPS/quality verdict"})))
+        Ok(json_result(&serde_json::json!({"samples": samples, "last_shot_id": last_shot_id, "achieved_sampling_hz": rate, "pattern": pattern, "note": "descriptive observation of sampled frames; not an FPS/quality verdict"})))
     }
 
     /// Save a named native-resolution baseline screenshot with capture metadata.
@@ -1677,8 +1697,7 @@ impl Server {
         Ok(self.with_observe(serde_json::json!({"dispatched": true, "action": "touch_pinch", "target": target.id, "mapping": mapping, "center": [cx, cy], "start_distance": start_d, "end_distance": end_d, "duration_ms": p.duration_ms}), &p.center.observe).await)
     }
 
-    /// Start one nested-niri private test target (own Wayland socket, D-Bus, a11y bus, clipboard).
-    #[tool(description = "Start a nested niri compositor as a private target: separate Wayland socket, private D-Bus session, accessibility bus and clipboard. This isolates desktop interaction, NOT filesystem/network access. Missing niri is a prerequisite error; no other compositor is substituted and the host is never taken over as a fallback.", annotations(destructive_hint = true))]
+    #[tool(description = "Start a nested compositor (sway, labwc, niri, hyprland or river; --sandbox-compositor picks one, else the host's own when installed, else the first installed) as a private target: separate Wayland socket, private D-Bus session, accessibility bus and clipboard. This isolates desktop interaction, NOT filesystem/network access. A compositor lacking screencopy, virtual pointer/keyboard or xdg-output is refused; the host is never taken over as a fallback.", annotations(destructive_hint = true))]
     async fn sandbox_start(&self, Parameters(p): Parameters<SandboxStartParams>) -> Result<CallToolResult, ErrorData> {
         let id = { let mut c = self.counters.lock().unwrap(); c.0 += 1; format!("sandbox-{}-{}", std::process::id(), c.0) };
         let (req_w, req_h) = (p.width.unwrap_or(1280), p.height.unwrap_or(720));
@@ -1686,7 +1705,7 @@ impl Server {
         // even if this request is cancelled while the blocking start runs,
         // the finished sandbox is registered (and thus reachable by
         // shutdown_cleanup) instead of being dropped and orphaned.
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(String, String, crate::apps::HostWindowOutcome), String>>();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(String, String, crate::apps::HostWindowOutcome, serde_json::Value), String>>();
         {
             let me = self.clone();
             let id2 = id.clone();
@@ -1696,9 +1715,10 @@ impl Server {
                     Ok(Ok((sb, spec, bus))) => {
                         let socket = spec.socket.clone();
                         let host_window = sb.host_window.clone();
+                        let compositor = sb.compositor_info.clone();
                         { let mut s = me.session.lock().unwrap(); s.targets.insert(id2.clone(), spec); }
                         me.sandboxes.lock().unwrap().insert(id2.clone(), sb);
-                        Ok((socket.to_string_lossy().to_string(), bus, host_window))
+                        Ok((socket.to_string_lossy().to_string(), bus, host_window, compositor))
                     }
                     Ok(Err(e)) => Err(e),
                     Err(e) => Err(e.to_string()),
@@ -1706,11 +1726,11 @@ impl Server {
                 let _ = tx.send(result);
             });
         }
-        let (socket, bus, host_window) = rx.await.map_err(|_| err("sandbox start task ended without reporting a result"))?.map_err(err)?;
+        let (socket, bus, host_window, compositor) = rx.await.map_err(|_| err("sandbox start task ended without reporting a result"))?.map_err(err)?;
         // Report effective geometry from the target itself.
         let disc = wayland::discover(&self.active_target(Some(&id))?);
         let info = disc.as_ref().map(|d| serde_json::to_value(&d.outputs).unwrap_or_default()).unwrap_or(serde_json::json!({"error": "discovery after start failed"}));
-        let mut body = serde_json::json!({"target": id, "kind": "sandbox", "socket": socket, "session_bus": bus, "outputs": info, "requested": {"width": req_w, "height": req_h}, "host_window": host_window, "note": "Use target_select to make it active, or pass target explicitly where supported. Desktop-interaction isolation only. A Flipped180 transform on the nested winit output is what nested niri advertises, and captures already correct for it."});
+        let mut body = serde_json::json!({"target": id, "kind": "sandbox", "socket": socket, "session_bus": bus, "outputs": info, "requested": {"width": req_w, "height": req_h}, "host_window": host_window, "compositor": compositor, "note": "Use target_select to make it active, or pass target explicitly where supported. Desktop-interaction isolation only. A transform on the nested output (nested niri advertises Flipped180) is already corrected for in captures."});
         if !disc.as_ref().is_ok_and(|d| d.outputs.iter().any(|o| i64::from(o.logical.width) == i64::from(req_w) && i64::from(o.logical.height) == i64::from(req_h))) {
             body["size_mismatch"] = serde_json::json!(true);
             body["size_note"] = serde_json::json!("No discovered output has the requested logical width and height: the nested compositor is a window on the host, and the host compositor decides its size; automatic resize is supported only on a niri host, where the window is floated and resized.");
@@ -1726,10 +1746,15 @@ impl Server {
         // Stop owned apps on this target first, and drop their entries so a
         // later stop can never re-signal a reaped pid/pgid.
         let app_ids: Vec<String> = self.apps_lock().iter().filter(|(_, a)| a.target_id == target_id).map(|(k, _)| k.clone()).collect();
-        for app_id in &app_ids { if let Some(entry) = self.apps_lock().remove(app_id) { let _ = crate::apps::stop_app(&entry, 1000); } }
+        for app_id in &app_ids {
+            let entry = self.apps_lock().remove(app_id);
+            if let Some(entry) = entry { let _ = tokio::task::spawn_blocking(move || crate::apps::stop_app(&entry, 1000)).await; }
+        }
         // Release held input and shut down clipboard ownership.
-        if let Some(dev) = self.inputs.lock().unwrap().remove(&target_id) { let _ = dev.lock().unwrap().release_all(); }
-        if let Some(h) = self.clipboards.lock().unwrap().remove(&target_id) { h.shutdown(); }
+        let dev = self.inputs.lock().unwrap().remove(&target_id);
+        if let Some(dev) = dev { let _ = tokio::task::spawn_blocking(move || dev.lock().unwrap().release_all()).await; }
+        let clip = self.clipboards.lock().unwrap().remove(&target_id);
+        if let Some(h) = clip { let _ = tokio::task::spawn_blocking(move || h.shutdown()).await; }
         let sb = self.sandboxes.lock().unwrap().remove(&target_id).ok_or_else(|| err(format!("target '{target_id}' is not a running sandbox started by this server")))?;
         tokio::task::spawn_blocking(move || crate::apps::stop_sandbox(&sb)).await.map_err(|e| err(e.to_string()))?;
         {
@@ -1809,13 +1834,17 @@ impl Server {
     #[tool(description = "Restart a server-launched app from its stored spec on the same target; returns the new app_id/pid. The old process must already be stopped or is stopped first.", annotations(destructive_hint = true))]
     async fn app_restart(&self, Parameters(p): Parameters<AppIdParams>) -> Result<CallToolResult, ErrorData> {
         let old = self.apps_lock().get(&p.app_id).cloned().ok_or_else(|| err(format!("unknown app '{}'", p.app_id)))?;
-        let (status, _) = crate::apps::app_status(&old);
-        if status == "running" { let e = old.clone(); tokio::task::spawn_blocking(move || crate::apps::stop_app(&e, 2000)).await.map_err(|e| err(e.to_string()))?.map_err(err)?; }
+        // Stop even when the leader exited: forked group members would otherwise outlive the dropped entry.
+        { let e = old.clone(); tokio::task::spawn_blocking(move || crate::apps::stop_app(&e, 2000)).await.map_err(|e| err(e.to_string()))?.map_err(err)?; }
         let target = self.active_target(Some(&old.target_id))?;
         let id = { let mut c = self.counters.lock().unwrap(); c.1 += 1; format!("app-{}", c.1) };
         let entry = crate::apps::launch_app(&id, &target, &old.argv, &old.cwd, &old.env, old.wayland_debug, now_ms()).map_err(err)?;
         let pid = entry.child.lock().unwrap().id();
-        self.apps_lock().insert(id.clone(), Arc::new(entry));
+        {
+            let mut apps = self.apps_lock();
+            apps.insert(id.clone(), Arc::new(entry));
+            apps.remove(&p.app_id);
+        }
         Ok(json_result(&serde_json::json!({"app_id": id, "pid": pid, "restarted_from": p.app_id, "target": target.id})))
     }
 
@@ -2091,8 +2120,8 @@ impl Server {
         let rid = rec.id.clone(); let rpath = rec.path.clone();
         // include_indicator:false is honoured: indicator_show is suppressed
         // while such a recording is active (screenshots hide it anyway).
-        if !include_indicator { self.record_no_indicator.lock().unwrap().insert(rid.clone()); }
         self.recordings.lock().unwrap().insert(rid.clone(), rec);
+        if !include_indicator { self.record_no_indicator.lock().unwrap().insert(rid.clone()); }
         Ok(json_result(&serde_json::json!({"recording_id": rid, "path": rpath, "include_indicator": include_indicator, "note": "screenshots exclude the activity indicator; with include_indicator:false the indicator is hidden before the first frame and suppressed during recording"})))
     }
 
@@ -2108,6 +2137,17 @@ impl Server {
         let error = rec.error.lock().unwrap().clone();
         Ok(json_result(&serde_json::json!({"recording_id": rec.id, "path": rec.path, "duration_ms": duration_ms, "frames_captured": frames, "fps_configured": rec.fps, "error": error})))
     }
+}
+
+fn crop_span(start: f64, len: f64, logical: f64, px_total: u32) -> (u32, u32) {
+    let scale = px_total as f64 / logical;
+    let p0 = ((start * scale).round().max(0.0) as u32).min(px_total);
+    let p1 = (((start + len) * scale).round().max(0.0) as u32).min(px_total).max(p0.saturating_add(1));
+    (p0, p1 - p0)
+}
+
+fn poll_wait(poll_ms: u64, min_ms: u64, limit_ms: u64, elapsed_ms: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(poll_ms.max(min_ms).min(limit_ms.saturating_sub(elapsed_ms)))
 }
 
 pub fn draw_mark(img: &mut RgbaImage, word: &crate::ocr::OcrWord, number: usize) {
@@ -2144,6 +2184,24 @@ pub fn draw_grid(img: &mut RgbaImage, t: &crate::coords::ShotTransform) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn crop_span_end_edge_fits_at_fractional_scale() {
+        let (x, w) = crop_span(1.0, 1279.0, 1280.0, 1920);
+        assert_eq!((x, w), (2, 1918));
+        assert!(x + w <= 1920);
+        assert_eq!(crop_span(0.0, 1280.0, 1280.0, 1920), (0, 1920));
+        assert_eq!(crop_span(0.0, 0.01, 1280.0, 1920).1, 1);
+    }
+
+    #[test]
+    fn poll_wait_is_clamped_to_deadline() {
+        let ms = |d: std::time::Duration| d.as_millis();
+        assert_eq!(ms(poll_wait(1_000_000_000, 100, 60_000, 0)), 60_000);
+        assert_eq!(ms(poll_wait(1_000_000_000, 100, 60_000, 59_000)), 1_000);
+        assert_eq!(ms(poll_wait(10, 100, 60_000, 0)), 100);
+        assert_eq!(ms(poll_wait(500, 100, 1_000, 2_000)), 0);
+    }
+
     #[test]
     fn text_matcher_case_handling() {
         let m = TextMatcher::new("Save", false, false).unwrap();

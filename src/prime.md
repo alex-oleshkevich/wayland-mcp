@@ -15,8 +15,8 @@ capabilities are explicit; a successful doctor exit does not mean every feature
 works. Native capture/input depend on the compositor's advertised protocols.
 GNOME/KDE host control normally requires explicit `--portal` and user consent.
 
-The binary needs PipeWire and xkbcommon. Optional features need `niri`,
-`dbus-daemon` and `at-spi2-registryd` (sandboxes), `ffmpeg` (video), and OCR model
+The binary needs PipeWire and xkbcommon. Optional features need one of `sway`, `labwc`, `niri`,
+`Hyprland`, `river` with `rivertile` plus `dbus-daemon` and `at-spi2-registryd` (sandboxes), `ffmpeg` (video), and OCR model
 files (`--ocr-dir` or `$XDG_CACHE_HOME/ocrs`, normally `~/.cache/ocrs`). Missing OCR
 models download only on an OCR request with `download_models:true`; doctor does
 not download them. CPU OCR is slow in debug builds; prefer a release binary.

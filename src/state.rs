@@ -3,7 +3,9 @@ use image::RgbaImage;
 use std::{collections::{HashMap, VecDeque}, sync::{atomic::{AtomicU64, Ordering}, Arc}};
 
 pub const MAX_SHOTS: usize = 32;
-pub struct Shot { pub transform: ShotTransform, pub image: Arc<RgbaImage> }
+/// Pixel budget across retained shots; older shots keep their transform (coordinates) but drop pixels.
+pub const MAX_SHOT_BYTES: usize = 256 << 20;
+pub struct Shot { pub transform: ShotTransform, pub image: Option<Arc<RgbaImage>> }
 
 #[derive(Clone, Default)]
 pub struct TargetLayout { pub generation: u64, pub outputs: Vec<OutputInfo> }
@@ -48,13 +50,18 @@ impl Session {
         if changed { entry.generation += 1; entry.outputs = outputs.to_vec(); }
         changed
     }
-    pub fn store_shot(&mut self, mut transform: ShotTransform, image: RgbaImage) -> ShotTransform {
+    pub fn store_shot(&mut self, mut transform: ShotTransform, image: Arc<RgbaImage>) -> ShotTransform {
         self.shot_counter += 1;
         transform.shot_id = format!("shot-{}-{}", self.process_nonce, self.shot_counter);
         transform.layout_generation = self.layout_generation(&transform.target_id);
         let t = transform.clone();
-        self.shots.push_back(Shot { transform, image: Arc::new(image) });
+        self.shots.push_back(Shot { transform, image: Some(image) });
         while self.shots.len() > MAX_SHOTS { self.shots.pop_front(); }
+        let mut bytes = 0;
+        for (i, shot) in self.shots.iter_mut().rev().enumerate() {
+            bytes += shot.image.as_ref().map_or(0, |img| img.len());
+            if i > 0 && bytes > MAX_SHOT_BYTES { shot.image = None; }
+        }
         t
     }
     pub fn get_shot(&self, id: &str) -> Result<&Shot, String> {
@@ -93,7 +100,7 @@ mod tests {
     fn other_target_discovery_does_not_stale_shot() {
         let mut s = Session::new();
         s.note_outputs("host", &[out("H", 100)]);
-        let shot = s.store_shot(transform("host"), RgbaImage::new(100, 100));
+        let shot = s.store_shot(transform("host"), Arc::new(RgbaImage::new(100, 100)));
         // Discovery on a different target with a different layout.
         s.note_outputs("sandbox-1", &[out("S", 50)]);
         s.note_outputs("sandbox-1", &[out("S", 60)]);
@@ -103,12 +110,20 @@ mod tests {
         assert!(s.resolve_point(Some(&shot.shot_id), 10.0, 10.0, "screenshot", "host").is_err());
     }
     #[test]
+    fn retained_pixels_stay_within_budget() {
+        let mut s = Session::new();
+        let ids: Vec<String> = (0..MAX_SHOTS).map(|_| s.store_shot(transform("host"), Arc::new(RgbaImage::new(3840, 2160))).shot_id).collect();
+        let bytes: usize = s.shots.iter().map(|sh| sh.image.as_ref().map_or(0, |i| i.len())).sum();
+        assert!(bytes <= 256 << 20, "retained {} MiB of pixels", bytes >> 20);
+        assert!(s.resolve_point(Some(&ids[0]), 1.0, 1.0, "screenshot", "host").is_ok(), "oldest shot's coordinates must still resolve");
+    }
+    #[test]
     fn shot_ids_are_unique_across_sessions() {
         let a = Session::new();
         let b = Session::new();
         assert_ne!(a.process_nonce, b.process_nonce);
         let mut a = a;
-        let shot = a.store_shot(transform("host"), RgbaImage::new(1, 1));
+        let shot = a.store_shot(transform("host"), Arc::new(RgbaImage::new(1, 1)));
         assert!(shot.shot_id.starts_with("shot-") && shot.shot_id.contains(&a.process_nonce));
         // A fresh session cannot resolve the other session's id by rebinding.
         assert!(b.get_shot(&shot.shot_id).is_err());

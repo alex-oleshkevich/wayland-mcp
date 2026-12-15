@@ -20,11 +20,14 @@ pub struct Config {
     pub indicator_history: usize,
     /// How long each action stays on the indicator.
     pub indicator_ttl_ms: u64,
+    pub sandbox_compositor: Option<crate::compositor::Kind>,
+    /// Host monitor the sandbox window is moved to (niri hosts).
+    pub sandbox_output: Option<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { portal: false, portal_timeout_ms: 150_000, touch_uinput: None, ocr_dir: None, indicator: true, indicator_history: 5, indicator_ttl_ms: 5000 }
+        Self { portal: false, portal_timeout_ms: 150_000, touch_uinput: None, ocr_dir: None, indicator: true, indicator_history: 5, indicator_ttl_ms: 5000, sandbox_compositor: None, sandbox_output: None }
     }
 }
 

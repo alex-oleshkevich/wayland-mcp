@@ -1,26 +1,76 @@
-//! Private nested-niri targets and server-owned application processes.
+//! Private nested-compositor targets and server-owned application processes.
 //! A sandbox isolates desktop interaction (own Wayland socket, D-Bus session,
 //! accessibility bus and clipboard) — it is NOT a filesystem/network sandbox.
 use crate::{server::data_dir, wayland::TargetSpec};
 use std::{collections::{HashMap, VecDeque}, io::{BufRead, BufReader}, os::unix::process::CommandExt, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}};
 
-/// Kills started child pids on drop unless disarmed (successful start).
-/// Prevents leaking niri/dbus-daemon/registryd, and anything the private bus
-/// (second field: its socket path) activated, on any error path.
-struct PidGuard(Vec<u32>, PathBuf);
-impl PidGuard {
-    fn disarm(&mut self) { self.0.clear(); }
-}
+/// On drop unless disarmed (successful start): stops anything on the private
+/// bus, stops and reaps the started daemons, removes the sandbox dir.
+struct PidGuard { children: Vec<Child>, dir: PathBuf, armed: bool }
 impl Drop for PidGuard {
     fn drop(&mut self) {
-        if self.0.is_empty() { return; }
-        // Bus clients first, while the bus still runs (same order as stop_sandbox).
-        stop_bus_clients(&self.1);
-        for pid in &self.0 { unsafe { libc::kill(*pid as i32, libc::SIGTERM); } }
-        // Pids and the bus stay in LIVE_SANDBOX_PIDS/LIVE_SANDBOX_BUSES
-        // (registered at spawn time): if a daemon ignores SIGTERM, a later
-        // shutdown sweep can still SIGKILL it, exactly as for a successfully
-        // started sandbox, whose daemons are deregistered only by stop_sandbox.
+        if !self.armed { return; }
+        let bus = self.dir.join("bus");
+        stop_bus_clients(&bus);
+        reap_children(std::mem::take(&mut self.children));
+        LIVE_SANDBOX_BUSES.lock().unwrap_or_else(|e| e.into_inner()).retain(|b| *b != bus);
+        remove_sandbox_dir(&self.dir);
+    }
+}
+
+/// SIGTERM, wait up to 1 s, SIGKILL, then reap each child and deregister its
+/// pid. Never signals a child already reaped, so a recycled pid is safe.
+fn reap_children(mut children: Vec<Child>) {
+    for c in children.iter_mut() { if still_running(c) { unsafe { libc::kill(c.id() as i32, libc::SIGTERM); } } }
+    for _ in 0..20 {
+        if children.iter_mut().map(still_running).filter(|r| *r).count() == 0 { break; }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    for c in children.iter_mut() {
+        if still_running(c) { let _ = c.kill(); }
+        let _ = c.wait();
+        deregister_sandbox_pid(c.id());
+    }
+}
+
+/// try_wait reaps the pid, so it leaves the shutdown kill list at once (pid reuse).
+fn still_running(c: &mut Child) -> bool {
+    if matches!(c.try_wait(), Ok(None)) { return true; }
+    deregister_sandbox_pid(c.id());
+    false
+}
+
+fn deregister_sandbox_pid(pid: u32) {
+    LIVE_SANDBOX_PIDS.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| *p != pid);
+}
+
+fn remove_sandbox_dir(dir: &Path) {
+    unmount_fuse_under(dir);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Server pid of a `sandbox-<serverpid>-<n>` dir name.
+fn sandbox_dir_server_pid(name: &str) -> Option<u32> {
+    let (pid, n) = name.strip_prefix("sandbox-")?.split_once('-')?;
+    n.parse::<u64>().ok()?;
+    pid.parse().ok()
+}
+
+/// Errs toward keeping a dir: any live pid (comm differs under symlinks/renames) or a bus that still answers.
+fn sandbox_in_use(pid: u32, dir: &Path) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists() || std::os::unix::net::UnixStream::connect(dir.join("bus")).is_ok()
+}
+
+/// Remove sandbox dirs left by servers that are no longer running: stop what
+/// is still on their bus, unmount FUSE under them, delete them.
+pub fn sweep_stale_sandboxes() {
+    let Ok(entries) = std::fs::read_dir(data_dir().join("sandboxes")) else { return };
+    for e in entries.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(sandbox_dir_server_pid) else { continue };
+        let dir = e.path();
+        if sandbox_in_use(pid, &dir) { continue; }
+        stop_bus_clients(&dir.join("bus"));
+        remove_sandbox_dir(&dir);
     }
 }
 
@@ -131,11 +181,12 @@ fn stop_bus_clients(bus: &Path) {
 pub struct Sandbox {
     pub target_id: String,
     pub dir: std::path::PathBuf,
-    pub niri_pid: u32,
-    pub bus_pid: Option<u32>,
+    pub compositor_pid: u32,
+    pub compositor: crate::compositor::Kind,
+    pub compositor_info: serde_json::Value,
     pub socket_name: String,
-    pub a11y_pid: Option<u32>,
     pub host_window: HostWindowOutcome,
+    children: Mutex<Vec<Child>>,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -171,7 +222,7 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(reader: R, stream: &str, 
             buf.clear();
             // Lossy decode: one non-UTF-8 byte must neither stop capture nor
             // close the pipe (which would SIGPIPE the app).
-            match br.read_until(b'\n', &mut buf) {
+            match read_capped_line(&mut br, &mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
                     let line = String::from_utf8_lossy(&buf);
@@ -183,6 +234,13 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(reader: R, stream: &str, 
             }
         }
     });
+}
+
+const MAX_LOG_LINE: u64 = 64 * 1024;
+
+/// One line, or the next MAX_LOG_LINE bytes of a longer one.
+fn read_capped_line<R: BufRead>(br: &mut R, buf: &mut Vec<u8>) -> std::io::Result<usize> {
+    std::io::Read::take(br, MAX_LOG_LINE).read_until(b'\n', buf)
 }
 
 /// Candidate locations of the distribution's session bus config.
@@ -221,17 +279,6 @@ fn window_id_with_pid(windows: &serde_json::Value, pid: u32) -> Option<u64> {
     windows.as_array()?.iter().find(|w| w["pid"].as_u64() == Some(pid as u64))?.get("id")?.as_u64()
 }
 
-/// True when any output in `niri msg -j outputs` JSON already reports mode or
-/// logical size `w`x`h` (a winit output may report only one of the two).
-fn outputs_have_size(outputs: &serde_json::Value, w: u32, h: u32) -> bool {
-    let (w, h) = (w as u64, h as u64);
-    outputs.as_object().map(|m| m.values().any(|o| {
-        let mode = o["current_mode"].as_u64().and_then(|index| usize::try_from(index).ok()).and_then(|index| o["modes"].as_array()?.get(index));
-        mode.is_some_and(|mode| mode["width"].as_u64() == Some(w) && mode["height"].as_u64() == Some(h))
-            || (o["logical"]["width"].as_u64() == Some(w) && o["logical"]["height"].as_u64() == Some(h))
-    })).unwrap_or(false)
-}
-
 /// Convert the nested winit output's physical pixels to the host window's logical pixels.
 fn host_window_size(windows: &serde_json::Value, workspaces: &serde_json::Value, outputs: &serde_json::Value, window_id: u64, width: u32, height: u32) -> (f64, [u32; 2], Option<String>) {
     let scale = (|| {
@@ -254,14 +301,14 @@ fn host_window_size(windows: &serde_json::Value, workspaces: &serde_json::Value,
 /// maps shortly after the nested Wayland socket appears, so poll briefly,
 /// bounded ~3 s) and float it at exactly `width`x`height`. Report unsupported
 /// hosts, lookup failures and action failures rather than claiming a resize.
-fn size_host_window(niri_pid: u32, width: u32, height: u32) -> HostWindowOutcome {
+fn size_host_window(compositor_pid: u32, width: u32, height: u32, physical: bool) -> HostWindowOutcome {
     if host_niri_socket().is_none() { return HostWindowOutcome::NotNiriHost; }
     let mut win_id = None;
     let mut lookup_error = None;
     for _ in 0..30 {
         match Command::new("niri").args(["msg", "-j", "windows"]).output() {
             Ok(out) if out.status.success() => match serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                Ok(v) => { win_id = window_id_with_pid(&v, niri_pid); lookup_error = None; }
+                Ok(v) => { win_id = window_id_with_pid(&v, compositor_pid); lookup_error = None; }
                 Err(e) => lookup_error = Some(format!("parse host niri windows: {e}")),
             },
             Ok(out) => lookup_error = Some(format!("host niri windows exited {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim())),
@@ -270,18 +317,22 @@ fn size_host_window(niri_pid: u32, width: u32, height: u32) -> HostWindowOutcome
         if win_id.is_some() { break; }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    let Some(window_id) = win_id else { return HostWindowOutcome::WindowNotFound { error: lookup_error.unwrap_or_else(|| format!("no host window matched nested niri pid {niri_pid} within 3 seconds")) }; };
+    let Some(window_id) = win_id else { return HostWindowOutcome::WindowNotFound { error: lookup_error.unwrap_or_else(|| format!("no host window matched nested compositor pid {compositor_pid} within 3 seconds")) }; };
     let id = window_id.to_string();
-    let action = |name: &str, size: Option<u32>| -> Result<(), String> {
+    let action = |name: &str, arg: Option<String>| -> Result<(), String> {
         let mut cmd = Command::new("niri");
         cmd.args(["msg", "action", name, "--id", &id]);
-        if let Some(size) = size { cmd.arg(size.to_string()); }
+        if let Some(arg) = arg { cmd.arg(arg); }
         match cmd.output() {
             Ok(out) if out.status.success() => Ok(()),
             Ok(out) => Err(format!("niri msg action {name} exited {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim())),
             Err(e) => Err(format!("niri msg action {name}: {e}")),
         }
     };
+    // Move before sizing: the scale lookup below must see the destination monitor.
+    if let Some(output) = &crate::config::get().sandbox_output {
+        if let Err(error) = action("move-window-to-monitor", Some(output.clone())) { return HostWindowOutcome::ResizeFailed { window_id, error }; }
+    }
     if let Err(error) = action("move-window-to-floating", None) { return HostWindowOutcome::ResizeFailed { window_id, error }; }
     // Float first, then re-read the window's workspace and its host output scale.
     let query = |name: &str| -> Result<serde_json::Value, String> {
@@ -296,9 +347,10 @@ fn size_host_window(niri_pid: u32, width: u32, height: u32) -> HostWindowOutcome
         Ok::<_, String>(host_window_size(&windows, &workspaces, &outputs, window_id, width, height))
     })();
     let (host_scale, host_logical, scale_note) = match geometry { Ok(size) => size, Err(e) => (1.0, [width, height], Some(format!("Host scale lookup failed; using 1.0: {e}"))) };
-    // SizeChange parses a bare number as SetFixed in HOST logical pixels; winit uses physical pixels.
+    // SizeChange parses a bare number as SetFixed in HOST logical pixels; nested niri (winit) sizes in physical pixels, wlroots/aquamarine guests in host logical pixels.
+    let host_logical = if physical { host_logical } else { [width, height] };
     for (name, size) in [("set-window-width", host_logical[0]), ("set-window-height", host_logical[1])] {
-        if let Err(mut error) = action(name, Some(size)) {
+        if let Err(mut error) = action(name, Some(size.to_string())) {
             if let Some(note) = &scale_note { error.push_str("; "); error.push_str(note); }
             return HostWindowOutcome::ResizeFailed { window_id, error };
         }
@@ -308,13 +360,14 @@ fn size_host_window(niri_pid: u32, width: u32, height: u32) -> HostWindowOutcome
 
 pub fn start_sandbox(id: &str, width: u32, height: u32) -> Result<(Sandbox, TargetSpec, String), String> {
     if sandbox_start_closed() { return Err("server is shutting down; refusing to start a sandbox that would not be registered or cleaned up".into()); }
-    let niri = std::process::Command::new("which").arg("niri").output().map_err(|e| e.to_string())?;
-    if !niri.status.success() { return Err("nested target requires the `niri` executable, which was not found in PATH. Install niri; no different compositor will be substituted and the host desktop will not be taken over.".into()); }
+    let (kind, reason) = crate::compositor::select(crate::config::get().sandbox_compositor, crate::compositor::detect_host(|k| std::env::var(k).ok()), crate::compositor::installed)?;
+    let name = kind.name();
     let dir = data_dir().join("sandboxes").join(id);
     let runtime = dir.join("runtime");
     // Never reuse a previous run's directory: stale bus/wayland sockets would
     // satisfy the waits below before the new daemons are listening.
     if dir.exists() { let _ = std::fs::remove_dir_all(&dir); }
+    let mut guard = PidGuard { children: Vec::new(), dir: dir.clone(), armed: true };
     std::fs::create_dir_all(&runtime).map_err(|e| format!("create sandbox dir: {e}"))?;
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)); }
@@ -322,7 +375,7 @@ pub fn start_sandbox(id: &str, width: u32, height: u32) -> Result<(Sandbox, Targ
     // service dir (dbus-daemon --session is exactly --config-file=session.conf).
     // A session bus hands its own environment to every service it activates,
     // so the host routing variables are removed here; the sandbox display is
-    // added via UpdateActivationEnvironment once niri is up. Until then an
+    // added via UpdateActivationEnvironment once the compositor is up. Until then an
     // activation finds no display instead of escaping to the host.
     let bus_path = dir.join("bus");
     let bus_addr = format!("unix:path={}", bus_path.display());
@@ -345,20 +398,18 @@ pub fn start_sandbox(id: &str, width: u32, height: u32) -> Result<(Sandbox, Targ
     // start_sandbox has not returned.
     register_sandbox_pid(bus_pid);
     register_sandbox_bus(&bus_path);
-    // Leak the handle intentionally: lifecycle is managed by pid in stop_sandbox.
-    std::mem::forget(bus_child);
-    // Every early return from here stops bus clients and kills bus/niri/a11y
-    // pids started so far.
-    let mut guard = PidGuard(vec![bus_pid], bus_path.clone());
+    guard.children.push(bus_child);
     for _ in 0..50 {
         if sandbox_start_closed() { return Err("sandbox start aborted by server shutdown".into()); }
         if dir.join("bus").exists() { break; } std::thread::sleep(std::time::Duration::from_millis(100));
     }
     if !dir.join("bus").exists() { return Err("private D-Bus daemon did not create its socket".into()); }
-    // Minimal niri config: fixed-size nested output, no host config.
-    let config_path = dir.join("niri-config.kdl");
-    std::fs::write(&config_path, format!("output \"winit\" {{\n    mode \"{width}x{height}@60\"\n    scale 1\n    position x=0 y=0\n}}\n")).map_err(|e| e.to_string())?;
-    let log_path = dir.join("niri.log");
+    for (file, text) in crate::compositor::config_files(kind, width, height) {
+        let path = dir.join(file);
+        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+        std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    }
+    let log_path = dir.join("compositor.log");
     let log_file = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
     let log_file2 = log_file.try_clone().map_err(|e| e.to_string())?;
     let host_display = std::env::var("WAYLAND_DISPLAY").map_err(|_| "WAYLAND_DISPLAY is not set; cannot locate the host Wayland socket for the nested compositor (no guessed socket name will be used)".to_string())?;
@@ -366,19 +417,17 @@ pub fn start_sandbox(id: &str, width: u32, height: u32) -> Result<(Sandbox, Targ
         let host_runtime = std::env::var("XDG_RUNTIME_DIR").map_err(|_| "XDG_RUNTIME_DIR is not set and WAYLAND_DISPLAY is not an absolute path; refusing to guess the host runtime directory".to_string())?;
         format!("{host_runtime}/{host_display}")
     };
-    let mut cmd = Command::new("niri");
+    let mut cmd = crate::compositor::launch(kind, &dir);
+    for var in HOST_SESSION_ROUTING_ENV { cmd.env_remove(var); }
     cmd.env("XDG_RUNTIME_DIR", &runtime)
         .env("WAYLAND_DISPLAY", &host_socket)
         .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
-        .env("NIRI_CONFIG", &config_path)
-        .env_remove("NIRI_SOCKET")
         .stdout(Stdio::from(log_file)).stderr(Stdio::from(log_file2));
     if sandbox_start_closed() { return Err("sandbox start aborted by server shutdown".into()); }
-    let child = cmd.spawn().map_err(|e| format!("start nested niri: {e}"))?;
-    let niri_pid = child.id();
-    register_sandbox_pid(niri_pid);
-    guard.0.push(niri_pid);
-    std::mem::forget(child);
+    let child = cmd.spawn().map_err(|e| format!("start nested {name}: {e}"))?;
+    let compositor_pid = child.id();
+    register_sandbox_pid(compositor_pid);
+    guard.children.push(child);
     // Wait for the child's own socket (never guess the name).
     let mut socket_name: Option<String> = None;
     for _ in 0..100 {
@@ -390,48 +439,39 @@ pub fn start_sandbox(id: &str, width: u32, height: u32) -> Result<(Sandbox, Targ
             }
         }
         if socket_name.is_some() { break; }
-        if unsafe { libc::kill(niri_pid as i32, 0) } != 0 {
+        if guard.children.last_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None))) {
             let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-            return Err(format!("nested niri exited during startup. Log:\n{}", log.chars().take(3000).collect::<String>()));
+            return Err(format!("nested {name} exited during startup. Log:\n{}", log.chars().take(3000).collect::<String>()));
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let socket_name = socket_name.ok_or_else(|| {
         let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-        format!("nested niri did not create a Wayland socket in {:?}. Log:\n{}", runtime, log.chars().take(3000).collect::<String>())
+        format!("nested {name} did not create a Wayland socket in {:?}. Log:\n{}", runtime, log.chars().take(3000).collect::<String>())
     })?;
-    // The nested compositor's IPC socket. niri binds it before it listens on
-    // the Wayland socket, so it exists by now unless binding failed (a
-    // runtime path longer than SUN_LEN, logged in niri.log); then the sandbox
-    // simply has no IPC, as before: NIRI_SOCKET stays unset, never the host's.
-    let niri_socket = std::fs::read_dir(&runtime).ok().and_then(|entries| entries.flatten().map(|e| e.path())
-        .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("niri.") && n.ends_with(".sock"))));
     let wayland_socket = runtime.join(&socket_name);
+    let spec = TargetSpec { id: id.to_string(), socket: wayland_socket.clone(), session_bus: Some(bus_addr.clone()), kind: "sandbox".into() };
+    let mut protocols = Err(String::new());
+    for _ in 0..20 {
+        protocols = crate::wayland::discover(&spec).and_then(|d| crate::compositor::check_protocols(kind, &d.globals));
+        if protocols.is_ok() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let protocols = protocols?;
+    let ipc = crate::compositor::ipc_endpoints(kind, &runtime).into_iter().next();
     // From now on every service the private bus activates runs inside the sandbox.
     let mut activation_env: Vec<(&str, &Path)> = vec![("WAYLAND_DISPLAY", &wayland_socket), ("XDG_RUNTIME_DIR", &runtime)];
-    if let Some(sock) = &niri_socket { activation_env.push(("NIRI_SOCKET", sock)); }
+    if let Some((var, value)) = &ipc { activation_env.push((var, Path::new(value))); }
     update_activation_environment(&bus_addr, &activation_env)?;
-    // On a niri host the nested compositor's size is decided by the host
-    // window, not by the nested config mode: float it at the requested size
-    // (no-op on hosts without niri IPC).
-    let host_window = size_host_window(niri_pid, width, height);
-    // Ask the nested compositor for the requested mode via its IPC socket; the
-    // effective geometry is always re-read and reported by the caller afterwards.
-    if let Some(sock) = &niri_socket {
-        let _ = Command::new("niri").args(["msg", "output", "winit", "custom-mode", &width.to_string(), &height.to_string(), "60000"])
-            .env("NIRI_SOCKET", sock).output();
-        // The winit output's mode follows the host window size, which the
-        // host applies asynchronously; wait (bounded) until it matches.
-        for _ in 0..30 {
-            if let Ok(out) = Command::new("niri").args(["msg", "-j", "outputs"]).env("NIRI_SOCKET", sock).output() {
-                if out.status.success() {
-                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) { if outputs_have_size(&v, width, height) { break; } }
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+    let host_window = size_host_window(compositor_pid, width, height, kind == crate::compositor::Kind::Niri);
+    let has_size = |d: &crate::wayland::Discovery| d.outputs.iter().any(|o| i64::from(o.logical.width) == i64::from(width) && i64::from(o.logical.height) == i64::from(height));
+    if let Ok(d) = crate::wayland::discover(&spec) {
+        if let Some(o) = d.outputs.iter().find(|_| !has_size(&d)) { crate::compositor::request_size(kind, &runtime, &wayland_socket, &o.name, width, height); }
     }
-    let spec = TargetSpec { id: id.to_string(), socket: wayland_socket.clone(), session_bus: Some(bus_addr.clone()), kind: "sandbox".into() };
+    for _ in 0..30 {
+        if crate::wayland::discover(&spec).is_ok_and(|d| has_size(&d)) { break; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     // Accessibility for the private bus: activating org.a11y.Bus only creates the
     // a11y bus; the registry (org.a11y.atspi root) is a separate daemon that a
     // private session does not autostart, so the sandbox owns one explicitly.
@@ -443,47 +483,35 @@ pub fn start_sandbox(id: &str, width: u32, height: u32) -> Result<(Sandbox, Targ
             strip_sandbox_host_env(&mut registryd);
             for var in HOST_SESSION_ROUTING_ENV { registryd.env_remove(var); }
             registryd.env("DBUS_SESSION_BUS_ADDRESS", &bus_addr).env("WAYLAND_DISPLAY", &wayland_socket).env("XDG_RUNTIME_DIR", &runtime);
-            if let Some(sock) = &niri_socket { registryd.env("NIRI_SOCKET", sock); }
+            if let Some((var, value)) = &ipc { registryd.env(var, value); }
             registryd
                 .stdout(Stdio::null()).stderr(Stdio::null());
             if let Ok(child) = registryd.spawn() {
                 a11y_pid = Some(child.id());
                 register_sandbox_pid(child.id());
-                guard.0.push(child.id());
-                std::mem::forget(child);
+                guard.children.push(child);
             }
             break;
         }
     }
     if a11y_pid.is_some() { std::thread::sleep(std::time::Duration::from_millis(400)); }
     if sandbox_start_closed() { return Err("sandbox start aborted by server shutdown".into()); }
-    guard.disarm();
-    // Pids were already registered at spawn time; nothing to extend here.
-    Ok((Sandbox { target_id: id.to_string(), dir, niri_pid, bus_pid: Some(bus_pid), socket_name, a11y_pid, host_window }, spec, bus_addr))
+    guard.armed = false;
+    let children = Mutex::new(std::mem::take(&mut guard.children));
+    Ok((Sandbox { target_id: id.to_string(), dir, compositor_pid, compositor: kind, compositor_info: serde_json::json!({"name": name, "reason": reason, "clipboard": protocols.clipboard, "indicator": protocols.indicator}), socket_name, host_window, children }, spec, bus_addr))
 }
 
 pub fn stop_sandbox(sb: &Sandbox) {
-    unsafe {
-        libc::kill(sb.niri_pid as i32, libc::SIGTERM);
-    }
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    unsafe {
-        if libc::kill(sb.niri_pid as i32, 0) == 0 { libc::kill(sb.niri_pid as i32, libc::SIGKILL); }
-    }
+    let mut children = std::mem::take(&mut *sb.children.lock().unwrap_or_else(|e| e.into_inner()));
+    let (compositor, rest): (Vec<Child>, Vec<Child>) = children.drain(..).partition(|c| c.id() == sb.compositor_pid);
+    reap_children(compositor);
     // Everything on this sandbox's bus (activated services, the a11y bus and
     // registry, leftover clients) before the bus itself goes away.
     let bus_path = sb.dir.join("bus");
     stop_bus_clients(&bus_path);
-    unsafe {
-        if let Some(pid) = sb.bus_pid { libc::kill(pid as i32, libc::SIGTERM); }
-        if let Some(pid) = sb.a11y_pid { libc::kill(pid as i32, libc::SIGTERM); }
-    }
-    // Deregister only after every daemon has been signalled, so a forced exit
-    // arriving mid-stop still finds them.
-    LIVE_SANDBOX_PIDS.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| *p != sb.niri_pid && Some(*p) != sb.bus_pid && Some(*p) != sb.a11y_pid);
+    reap_children(rest);
     LIVE_SANDBOX_BUSES.lock().unwrap_or_else(|e| e.into_inner()).retain(|b| *b != bus_path);
-    unmount_fuse_under(&sb.dir);
-    let _ = std::fs::remove_dir_all(&sb.dir);
+    remove_sandbox_dir(&sb.dir);
 }
 
 /// Decode a /proc/self/mountinfo path field (`\ooo` octal escapes).
@@ -666,21 +694,6 @@ mod tests {
     }
 
     #[test]
-    fn outputs_have_size_accepts_mode_or_logical() {
-        let outputs = serde_json::json!({"winit": {"current_mode": 1, "modes": [{"width": 1913, "height": 2105}, {"width": 800, "height": 600}], "logical": {"width": 400, "height": 300}}});
-        assert!(outputs_have_size(&outputs, 800, 600), "current_mode indexes the modes array");
-        assert!(outputs_have_size(&outputs, 400, 300), "logical size also matches independently");
-        assert!(!outputs_have_size(&outputs, 1913, 2105), "inactive modes must not match");
-        let logical_only = serde_json::json!({"winit": {"current_mode": null, "modes": [], "logical": {"width": 640, "height": 480}}});
-        assert!(outputs_have_size(&logical_only, 640, 480));
-        assert!(!outputs_have_size(&logical_only, 641, 480));
-        let invalid_index = serde_json::json!({"winit": {"current_mode": 2, "modes": [{"width": 800, "height": 600}], "logical": {"width": 640, "height": 480}}});
-        assert!(outputs_have_size(&invalid_index, 640, 480), "logical fallback survives an invalid mode index");
-        assert!(!outputs_have_size(&invalid_index, 800, 600));
-        assert!(!outputs_have_size(&serde_json::json!([]), 800, 600), "non-object outputs");
-    }
-
-    #[test]
     fn host_window_size_accounts_for_host_scale_and_falls_back() {
         let windows = serde_json::json!([{"id": 1, "workspace_id": 10}, {"id": 42, "workspace_id": 20}]);
         let workspaces = serde_json::json!([{"id": 10, "output": "OTHER"}, {"id": 20, "output": "DP-1"}]);
@@ -765,7 +778,52 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs a host niri session (TESTING.md)"]
+    fn sandbox_dir_server_pid_parses_only_server_dirs() {
+        assert_eq!(sandbox_dir_server_pid("sandbox-1234-7"), Some(1234));
+        for name in ["sandbox-1234", "envp-a-1", "sandbox-x-1", "sandbox-1-x", "other"] { assert_eq!(sandbox_dir_server_pid(name), None, "{name}"); }
+    }
+
+    #[test]
+    fn sandbox_in_use_when_pid_alive_or_bus_answers() {
+        let dir = std::env::temp_dir().join(format!("wayland-mcp-sweep-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut dead = Command::new("true").spawn().unwrap();
+        let pid = dead.id();
+        dead.wait().unwrap();
+        assert!(sandbox_in_use(std::process::id(), &dir));
+        assert!(!sandbox_in_use(pid, &dir));
+        let bus = std::os::unix::net::UnixListener::bind(dir.join("bus")).unwrap();
+        assert!(sandbox_in_use(pid, &dir), "a bus that still answers keeps the dir");
+        drop(bus);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn log_lines_are_capped() {
+        let mut data = vec![b'x'; 150 * 1024];
+        data.extend_from_slice(b"\nok\n");
+        let mut br = BufReader::new(&data[..]);
+        let mut lens = Vec::new();
+        let mut buf = Vec::new();
+        loop { buf.clear(); match read_capped_line(&mut br, &mut buf).unwrap() { 0 => break, n => lens.push(n) } }
+        assert_eq!(lens, [65536, 65536, 150 * 1024 - 131072 + 1, 3]);
+    }
+
+    #[test]
+    fn guard_drop_reaps_children_and_removes_dir() {
+        let dir = std::env::temp_dir().join(format!("wmcp-guard-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("runtime")).unwrap();
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        register_sandbox_pid(pid);
+        drop(PidGuard { children: vec![child], dir: dir.clone(), armed: true });
+        assert!(!dir.exists());
+        assert!(!Path::new(&format!("/proc/{pid}")).exists() || std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| parse_proc_stat(&s).is_some_and(|(st, _)| st != 'Z')), "child left as zombie");
+        assert!(!LIVE_SANDBOX_PIDS.lock().unwrap().contains(&pid));
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland session and a sandbox compositor (TESTING.md)"]
     fn sandbox_bus_activates_services_inside_the_sandbox() {
         // Short ids: niri's IPC socket path under runtime/ must fit SUN_LEN.
         let (sb, spec, bus_addr) = start_sandbox(&format!("envp-a-{}", std::process::id()), 640, 480).unwrap();
@@ -780,7 +838,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs a host niri session (TESTING.md)"]
+    #[ignore = "needs a Wayland session and a sandbox compositor (TESTING.md)"]
     fn sandbox_stop_stops_bus_activated_services() {
         let (sb, _spec, bus_addr) = start_sandbox(&format!("envp-b-{}", std::process::id()), 640, 480).unwrap();
         let (pid, _env) = activate_env_probe(&sb, &bus_addr);

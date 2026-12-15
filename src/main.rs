@@ -30,6 +30,8 @@ mod wayland;
 mod touch;
 #[cfg(target_os = "linux")]
 mod config;
+#[cfg(target_os = "linux")]
+mod compositor;
 
 #[cfg(target_os = "linux")]
 use clap::Parser;
@@ -88,6 +90,14 @@ struct Cli {
     #[arg(long, global = true, env = "WAYLAND_MCP_INDICATOR_TTL_MS", default_value_t = 5000, value_name = "MS",
           value_parser = clap::value_parser!(u64).range(500..=60_000))]
     indicator_ttl_ms: u64,
+    /// Compositor for sandbox targets: sway, labwc, niri, hyprland or river.
+    /// Default: the host's own when it is one of these, else the first installed
+    /// in that order.
+    #[arg(long, global = true, env = "WAYLAND_MCP_SANDBOX_COMPOSITOR", value_name = "NAME", value_enum)]
+    sandbox_compositor: Option<compositor::Kind>,
+    /// Host monitor that sandbox windows open on (niri hosts), e.g. eDP-1.
+    #[arg(long, global = true, env = "WAYLAND_MCP_SANDBOX_OUTPUT", value_name = "OUTPUT")]
+    sandbox_output: Option<String>,
 }
 
 #[cfg(target_os = "linux")]
@@ -338,6 +348,9 @@ fn parse_touch_mapping(s: &str) -> Result<String, String> {
 #[cfg(target_os = "linux")]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // A fixed threshold stops glibc raising it to 32 MiB after the first frame is freed, which parks multi-MB encode buffers in arenas forever.
+    #[cfg(target_env = "gnu")]
+    unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 4 << 20); }
     let cli = Cli::parse();
     // Reject bad call arguments before anything starts.
     let call_args = match &cli.command {
@@ -356,6 +369,8 @@ async fn main() -> anyhow::Result<()> {
         indicator: !cli.no_indicator,
         indicator_history: cli.indicator_history.into(),
         indicator_ttl_ms: cli.indicator_ttl_ms,
+        sandbox_compositor: cli.sandbox_compositor,
+        sandbox_output: cli.sandbox_output,
     });
     let exclude: Vec<String> = cli.exclude_tools.into_iter().filter(|s| !s.is_empty()).collect();
     let include: Option<Vec<String>> = cli.tools.map(|v| v.into_iter().filter(|s| !s.is_empty()).collect());
@@ -396,6 +411,7 @@ async fn main() -> anyhow::Result<()> {
     let cleanup = server.clone();
     let (stdin, stdout) = stdio();
     let transport = AsyncRwTransport::new_server(stdin, stdout).with_max_line_length(MAX_REQUEST_LINE_BYTES);
+    apps::sweep_stale_sandboxes();
     let service = server.serve(transport).await?;
     // SIGTERM/SIGINT → cancel the service so waiting() returns and the cleanup
     // below runs (otherwise the process dies instantly and leaks sandboxes).

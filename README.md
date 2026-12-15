@@ -33,7 +33,7 @@ sandbox to your real desktop.
   back afterwards.
 - Wait for the screen or a piece of text to change, and save baselines to
   compare against later.
-- Run a sandbox: a nested niri session with its own Wayland socket, D-Bus
+- Run a sandbox: a nested sway, labwc, niri, Hyprland or river session with its own Wayland socket, D-Bus
   session, accessibility bus and clipboard. Launch apps inside it and read
   their logs.
 - Batch several actions, record traces and replay them, and record the screen
@@ -84,7 +84,7 @@ Some features call other programs at runtime:
 
 | Feature | Needs |
 |---|---|
-| Sandbox | `niri`, `dbus-daemon`, `at-spi2-registryd` |
+| Sandbox | one of `sway`, `labwc`, `niri`, `Hyprland`, `river` + `rivertile` (river-classic); `dbus-daemon`, `at-spi2-registryd`; `wlr-randr` sizes labwc and river |
 | Screen recording | `ffmpeg` |
 | OCR | model files, downloaded with `curl` on the first OCR call that passes `download_models:true` |
 
@@ -141,6 +141,8 @@ Options:
 | `--no-indicator` | Turns off the on-screen overlay that shows what the agent is doing. |
 | `--indicator-history <N>` | How many recent actions the overlay lists, newest on top (default 5, range 1-20). |
 | `--indicator-ttl-ms <MS>` | How long each action stays on the overlay before it disappears (default 5000, range 500-60000). |
+| `--sandbox-compositor <NAME>` | Compositor for sandboxes: `sway`, `labwc`, `niri`, `hyprland` or `river`. Default: the host's own when it is one of these and installed, else the first installed in that order. A named one that is missing is an error. |
+| `--sandbox-output <OUTPUT>` | Host monitor that sandbox windows open on, e.g. `eDP-1` (niri hosts; `niri msg outputs` lists names). Default: wherever the host opens new windows. |
 | `--tools <A,B>` | Exposes only these tools. |
 | `--exclude-tools <A,B>` | Hides these tools. |
 
@@ -154,8 +156,8 @@ wayland-mcp --exclude-tools record_start,app_launch
 Each option except the tool filters can also come from an environment
 variable: `WAYLAND_MCP_PORTAL`, `WAYLAND_MCP_PORTAL_TIMEOUT_MS`,
 `WAYLAND_MCP_TOUCH_UINPUT`, `WAYLAND_MCP_OCR_DIR`,
-`WAYLAND_MCP_NO_INDICATOR`, `WAYLAND_MCP_INDICATOR_HISTORY` (a number,
-1-20) and `WAYLAND_MCP_INDICATOR_TTL_MS` (milliseconds, 500-60000).
+`WAYLAND_MCP_NO_INDICATOR`, `WAYLAND_MCP_SANDBOX_COMPOSITOR`,
+`WAYLAND_MCP_INDICATOR_HISTORY` (a number, 1-20) and `WAYLAND_MCP_INDICATOR_TTL_MS` (milliseconds, 500-60000).
 `WAYLAND_MCP_PORTAL` and `WAYLAND_MCP_NO_INDICATOR` are the on/off ones;
 they take `1`/`0` (or
 `true`/`false`, `yes`/`no`). A flag on the command line wins over its

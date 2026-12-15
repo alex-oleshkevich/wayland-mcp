@@ -74,20 +74,33 @@ install the agent skill with `npx skills add alex-oleshkevich/wayland-mcp`.
 ## Targets
 
 - `host`: the desktop the server was started on (`WAYLAND_DISPLAY`).
-- `sandbox-N`: created by `sandbox_start` — a nested **niri** compositor with a
-  private Wayland socket, private D-Bus session, accessibility bus and
-  clipboard. Services the private bus activates (portals, a11y bus, desktop
-  daemons) run with the sandbox's `WAYLAND_DISPLAY`, `NIRI_SOCKET` and
-  `XDG_RUNTIME_DIR`, never the host's, and are stopped with the sandbox. It
-  isolates desktop interaction only; it is **not** a filesystem/network
-  sandbox. Requires the `niri` executable; no other compositor is
-  substituted. `target_select` switches explicitly; there is no automatic
-  fallback from an unavailable sandbox to the host. The nested compositor is
-  a window on the host, so the host decides its size: on a niri host
-  `sandbox_start` floats that window and resizes it (compensating the host
-  output scale) to `width`×`height`; elsewhere the response reports
-  `requested` vs the effective outputs with `size_mismatch`. The nested
-  winit output advertises `Flipped180`; captures correct for it.
+- `sandbox-N`: created by `sandbox_start` — a nested compositor (sway, labwc,
+  niri, Hyprland or river) with a private Wayland socket, private D-Bus
+  session, accessibility bus and clipboard. `--sandbox-compositor NAME`
+  (`WAYLAND_MCP_SANDBOX_COMPOSITOR`) picks one and never falls back; otherwise
+  the host's own compositor when it is one of the five and installed, else the
+  first installed of sway, labwc, niri, hyprland, river. The guest must
+  advertise `zwlr_screencopy_manager_v1`, `zwlr_virtual_pointer_manager_v1`,
+  `zwp_virtual_keyboard_manager_v1` and `zxdg_output_manager_v1` or the start
+  fails; the result's `compositor` block names the choice, the reason, and
+  whether clipboard (data-control) and the indicator (layer-shell) work.
+  Services the private bus activates (portals, a11y bus, desktop daemons) run
+  with the sandbox's `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR` and compositor IPC
+  variable (`NIRI_SOCKET`, `SWAYSOCK` or `HYPRLAND_INSTANCE_SIGNATURE`), never
+  the host's, and are stopped with the sandbox. It isolates desktop
+  interaction only; it is **not** a filesystem/network sandbox.
+  `target_select` switches explicitly; there is no automatic fallback from an
+  unavailable sandbox to the host. The nested compositor is a window on the
+  host, so the host decides its size: on a niri host `sandbox_start` floats
+  that window and resizes it to `width`×`height` (compensating the host scale
+  for nested niri, which sizes in physical pixels), then asks the guest for
+  the mode (niri/sway/Hyprland IPC, `wlr-randr` for labwc/river) and returns
+  once an output has that logical size or 3 s pass; otherwise the response
+  reports `requested` vs the effective outputs with `size_mismatch`.
+  `desktop_info` lists windows via niri, sway or Hyprland IPC; labwc and river
+  have none. Nested niri's winit output advertises `Flipped180`; captures
+  correct for it. Nested Hyprland's IPC socket path exceeds the Unix socket
+  limit under the sandbox directory, so it has no IPC (no window list).
 
 ## Coordinate contract
 
