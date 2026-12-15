@@ -43,13 +43,22 @@ pub fn detect_host(env: impl Fn(&str) -> Option<String>) -> Option<Kind> {
     ALL.into_iter().find(|k| desktop.split(':').any(|d| d == k.name()))
 }
 
-pub fn select(explicit: Option<Kind>, host: Option<Kind>, installed: impl Fn(Kind) -> bool) -> Result<(Kind, String), String> {
+fn headless_capable(kind: Kind) -> bool { matches!(kind, Kind::Sway | Kind::Labwc | Kind::River) }
+
+pub fn select(explicit: Option<Kind>, host: Option<Kind>, window: bool, installed: impl Fn(Kind) -> bool) -> Result<(Kind, String, bool), String> {
     if let Some(k) = explicit {
         if !installed(k) { return Err(format!("sandbox compositor `{}` was requested (--sandbox-compositor / WAYLAND_MCP_SANDBOX_COMPOSITOR) but it needs {} on PATH; no other compositor is substituted", k.name(), requirement(k))); }
-        return Ok((k, "requested by --sandbox-compositor / WAYLAND_MCP_SANDBOX_COMPOSITOR".into()));
+        let headless = !window && headless_capable(k);
+        let reason = if window || headless { "requested by --sandbox-compositor / WAYLAND_MCP_SANDBOX_COMPOSITOR".into() } else { format!("requested by --sandbox-compositor / WAYLAND_MCP_SANDBOX_COMPOSITOR; {} cannot run headless, so it runs as a window on the desktop", k.name()) };
+        return Ok((k, reason, headless));
     }
-    if let Some(k) = host.filter(|k| installed(*k)) { return Ok((k, "same as the host compositor".into())); }
-    ALL.into_iter().find(|k| installed(*k)).map(|k| (k, "first installed of sway, labwc, niri, hyprland, river".into()))
+    if !window {
+        if let Some(k) = host.filter(|k| headless_capable(*k) && installed(*k)) { return Ok((k, "same as the host compositor, headless".into(), true)); }
+        if let Some(k) = ALL.into_iter().find(|k| headless_capable(*k) && installed(*k)) { return Ok((k, "first installed of sway, labwc, river, headless".into(), true)); }
+    }
+    let note = if window { "" } else { "; no headless-capable compositor (sway, labwc, river with rivertile) is installed, so it runs as a window on the desktop" };
+    if let Some(k) = host.filter(|k| installed(*k)) { return Ok((k, format!("same as the host compositor{note}"), false)); }
+    ALL.into_iter().find(|k| installed(*k)).map(|k| (k, format!("first installed of sway, labwc, niri, hyprland, river{note}"), false))
         .ok_or_else(|| "a sandbox needs one of these compositors on PATH: sway, labwc, niri, Hyprland, river with rivertile (choose one with --sandbox-compositor NAME)".into())
 }
 
@@ -63,8 +72,9 @@ pub fn config_files(kind: Kind, width: u32, height: u32) -> Vec<(&'static str, S
     }
 }
 
-pub fn launch(kind: Kind, dir: &Path) -> Command {
+pub fn launch(kind: Kind, dir: &Path, headless: bool) -> Command {
     let mut cmd = Command::new(kind.binary());
+    if headless { cmd.env("WLR_BACKENDS", "headless").env("WLR_LIBINPUT_NO_DEVICES", "1"); }
     match kind {
         Kind::Niri => { cmd.env("NIRI_CONFIG", dir.join("niri-config.kdl")); }
         Kind::Sway => { cmd.arg("-c").arg(dir.join("sway.conf")); }
@@ -154,23 +164,38 @@ mod tests {
 
     #[test]
     fn explicit_choice_wins_and_never_falls_back() {
-        assert_eq!(select(Some(Kind::River), Some(Kind::Niri), |_| true).unwrap().0, Kind::River);
-        let e = select(Some(Kind::Sway), Some(Kind::Niri), |k| k != Kind::Sway).unwrap_err();
+        assert_eq!(select(Some(Kind::River), Some(Kind::Niri), true, |_| true).unwrap().0, Kind::River);
+        let e = select(Some(Kind::Sway), Some(Kind::Niri), true, |k| k != Kind::Sway).unwrap_err();
         assert!(e.contains("`sway`") && e.contains("on PATH") && e.contains("no other compositor"), "{e}");
     }
 
     #[test]
     fn host_compositor_is_preferred_when_installed() {
-        assert_eq!(select(None, Some(Kind::Hyprland), |_| true).unwrap().0, Kind::Hyprland);
-        assert_eq!(select(None, Some(Kind::Hyprland), |k| k != Kind::Hyprland).unwrap().0, Kind::Sway);
+        assert_eq!(select(None, Some(Kind::Hyprland), true, |_| true).unwrap().0, Kind::Hyprland);
+        assert_eq!(select(None, Some(Kind::Hyprland), true, |k| k != Kind::Hyprland).unwrap().0, Kind::Sway);
     }
 
     #[test]
     fn fallback_follows_fixed_order() {
-        assert_eq!(select(None, None, |k| matches!(k, Kind::Niri | Kind::River)).unwrap().0, Kind::Niri);
-        assert_eq!(select(None, None, |k| k == Kind::River).unwrap().0, Kind::River);
-        let e = select(None, None, |_| false).unwrap_err();
+        assert_eq!(select(None, None, true, |k| matches!(k, Kind::Niri | Kind::River)).unwrap().0, Kind::Niri);
+        assert_eq!(select(None, None, true, |k| k == Kind::River).unwrap().0, Kind::River);
+        let e = select(None, None, true, |_| false).unwrap_err();
         assert!(["sway", "labwc", "niri", "Hyprland", "river", "--sandbox-compositor"].iter().all(|n| e.contains(n)), "{e}");
+    }
+
+    #[test]
+    fn headless_by_default_window_when_needed() {
+        let pick = |explicit, host, window, inst: fn(Kind) -> bool| { let (k, r, h) = select(explicit, host, window, inst).unwrap(); (k, h, r) };
+        assert_eq!(pick(None, Some(Kind::Niri), false, |_| true).0, Kind::Sway);
+        assert!(pick(None, Some(Kind::Niri), false, |_| true).1);
+        assert_eq!((pick(None, Some(Kind::River), false, |_| true).0, pick(None, Some(Kind::River), false, |_| true).1), (Kind::River, true));
+        assert_eq!(pick(None, Some(Kind::Niri), false, |k| matches!(k, Kind::Niri | Kind::Labwc)).0, Kind::Labwc);
+        let (k, h, r) = pick(None, Some(Kind::Niri), false, |k| matches!(k, Kind::Niri | Kind::Hyprland));
+        assert!(k == Kind::Niri && !h && r.contains("runs as a window"), "{r}");
+        let (k, h, r) = pick(Some(Kind::Hyprland), None, false, |_| true);
+        assert!(k == Kind::Hyprland && !h && r.contains("cannot run headless"), "{r}");
+        assert_eq!((pick(Some(Kind::Labwc), None, false, |_| true).1, pick(Some(Kind::Labwc), None, true, |_| true).1), (true, false));
+        assert_eq!((pick(None, Some(Kind::Niri), true, |_| true).0, pick(None, Some(Kind::Niri), true, |_| true).1), (Kind::Niri, false));
     }
 
     #[test]

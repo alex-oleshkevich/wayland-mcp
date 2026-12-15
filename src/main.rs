@@ -95,9 +95,13 @@ struct Cli {
     /// in that order.
     #[arg(long, global = true, env = "WAYLAND_MCP_SANDBOX_COMPOSITOR", value_name = "NAME", value_enum)]
     sandbox_compositor: Option<compositor::Kind>,
-    /// Host monitor that sandbox windows open on (niri hosts), e.g. eDP-1.
+    /// Host monitor that windowed sandboxes open on (niri hosts), e.g. eDP-1.
     #[arg(long, global = true, env = "WAYLAND_MCP_SANDBOX_OUTPUT", value_name = "OUTPUT")]
     sandbox_output: Option<String>,
+    /// Run sandboxes as a window on the desktop instead of headless. Implied
+    /// when only niri or Hyprland is available or requested.
+    #[arg(long, global = true, env = "WAYLAND_MCP_SANDBOX_WINDOW", value_parser = clap::builder::BoolishValueParser::new())]
+    sandbox_window: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -371,6 +375,7 @@ async fn main() -> anyhow::Result<()> {
         indicator_ttl_ms: cli.indicator_ttl_ms,
         sandbox_compositor: cli.sandbox_compositor,
         sandbox_output: cli.sandbox_output,
+        sandbox_window: cli.sandbox_window,
     });
     let exclude: Vec<String> = cli.exclude_tools.into_iter().filter(|s| !s.is_empty()).collect();
     let include: Option<Vec<String>> = cli.tools.map(|v| v.into_iter().filter(|s| !s.is_empty()).collect());

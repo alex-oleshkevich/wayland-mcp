@@ -77,9 +77,16 @@ install the agent skill with `npx skills add alex-oleshkevich/wayland-mcp`.
 - `sandbox-N`: created by `sandbox_start` — a nested compositor (sway, labwc,
   niri, Hyprland or river) with a private Wayland socket, private D-Bus
   session, accessibility bus and clipboard. `--sandbox-compositor NAME`
-  (`WAYLAND_MCP_SANDBOX_COMPOSITOR`) picks one and never falls back; otherwise
-  the host's own compositor when it is one of the five and installed, else the
-  first installed of sway, labwc, niri, hyprland, river. The guest must
+  (`WAYLAND_MCP_SANDBOX_COMPOSITOR`) picks one and never falls back. Sandboxes
+  run headless by default (`WLR_BACKENDS=headless`, no window on the host):
+  the host's own compositor when it is sway, labwc or river, else the first
+  installed of those three. niri and Hyprland cannot run headless, so naming
+  one runs it as a window; when none of the three is installed the sandbox
+  also falls back to a window and the `compositor.reason` says so.
+  `--sandbox-window` (`WAYLAND_MCP_SANDBOX_WINDOW`) asks for a window: the
+  host's own compositor when it is one of the five and installed, else the
+  first installed of sway, labwc, niri, hyprland, river. `compositor.headless`
+  and `host_window.status` (`headless`) report the mode. The guest must
   advertise `zwlr_screencopy_manager_v1`, `zwlr_virtual_pointer_manager_v1`,
   `zwp_virtual_keyboard_manager_v1` and `zxdg_output_manager_v1` or the start
   fails; the result's `compositor` block names the choice, the reason, and
@@ -90,8 +97,10 @@ install the agent skill with `npx skills add alex-oleshkevich/wayland-mcp`.
   the host's, and are stopped with the sandbox. It isolates desktop
   interaction only; it is **not** a filesystem/network sandbox.
   `target_select` switches explicitly; there is no automatic fallback from an
-  unavailable sandbox to the host. The nested compositor is a window on the
-  host, so the host decides its size: on a niri host `sandbox_start` floats
+  unavailable sandbox to the host. A headless guest sets its own output mode
+  (sway IPC, `wlr-randr` for labwc/river). A windowed guest is a window on the
+  host, so the host decides its size; `--sandbox-output` and the host-focus
+  restore (the window focused before the start is refocused) apply only then: on a niri host `sandbox_start` floats
   that window and resizes it to `width`×`height` (compensating the host scale
   for nested niri, which sizes in physical pixels), then asks the guest for
   the mode (niri/sway/Hyprland IPC, `wlr-randr` for labwc/river) and returns

@@ -23,11 +23,12 @@ pub struct Config {
     pub sandbox_compositor: Option<crate::compositor::Kind>,
     /// Host monitor the sandbox window is moved to (niri hosts).
     pub sandbox_output: Option<String>,
+    pub sandbox_window: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { portal: false, portal_timeout_ms: 150_000, touch_uinput: None, ocr_dir: None, indicator: true, indicator_history: 5, indicator_ttl_ms: 5000, sandbox_compositor: None, sandbox_output: None }
+        Self { portal: false, portal_timeout_ms: 150_000, touch_uinput: None, ocr_dir: None, indicator: true, indicator_history: 5, indicator_ttl_ms: 5000, sandbox_compositor: None, sandbox_output: None, sandbox_window: false }
     }
 }
 

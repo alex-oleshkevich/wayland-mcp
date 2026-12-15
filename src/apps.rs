@@ -56,20 +56,38 @@ fn sandbox_dir_server_pid(name: &str) -> Option<u32> {
     pid.parse().ok()
 }
 
-/// Errs toward keeping a dir: any live pid (comm differs under symlinks/renames) or a bus that still answers.
-fn sandbox_in_use(pid: u32, dir: &Path) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists() || std::os::unix::net::UnixStream::connect(dir.join("bus")).is_ok()
+// Environment first: every sandbox process carries its runtime dir or bus; argv covers compositors with file caps, whose environ is unreadable.
+fn sandbox_pids(dir: &Path) -> Vec<u32> {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let runtime = [b"XDG_RUNTIME_DIR=".as_slice(), dir.join("runtime").as_os_str().as_bytes()].concat();
+    let bus = dir.join("bus");
+    let prefix = [dir.as_os_str().as_bytes(), b"/"].concat();
+    let (me, uid) = (std::process::id(), unsafe { libc::getuid() });
+    let Ok(dirs) = std::fs::read_dir("/proc") else { return Vec::new() };
+    dirs.flatten().filter_map(|d| {
+        let pid: u32 = d.file_name().to_str()?.parse().ok()?;
+        if pid == me || d.metadata().ok()?.uid() != uid { return None; }
+        let environ = std::fs::read(d.path().join("environ")).unwrap_or_default();
+        let cmdline = std::fs::read(d.path().join("cmdline")).unwrap_or_default();
+        (environ.split(|b| *b == 0).any(|e| e == runtime.as_slice()
+            || e.strip_prefix(b"DBUS_SESSION_BUS_ADDRESS=").and_then(|a| std::str::from_utf8(a).ok()).is_some_and(|a| bus_address_names_socket(a, &bus)))
+            || cmdline.windows(prefix.len()).any(|w| w == prefix.as_slice()))
+            .then_some(pid)
+    }).collect()
 }
 
-/// Remove sandbox dirs left by servers that are no longer running: stop what
-/// is still on their bus, unmount FUSE under them, delete them.
-pub fn sweep_stale_sandboxes() {
-    let Ok(entries) = std::fs::read_dir(data_dir().join("sandboxes")) else { return };
+pub fn sweep_stale_sandboxes() { sweep_sandboxes_in(&data_dir().join("sandboxes")); }
+
+fn sweep_sandboxes_in(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else { return };
     for e in entries.flatten() {
         let Some(pid) = e.file_name().to_str().and_then(sandbox_dir_server_pid) else { continue };
         let dir = e.path();
-        if sandbox_in_use(pid, &dir) { continue; }
-        stop_bus_clients(&dir.join("bus"));
+        if Path::new(&format!("/proc/{pid}")).exists() { continue; }
+        let pids = sandbox_pids(&dir);
+        // Nothing visible yet the bus answers: the owner lives in another pid namespace.
+        if pids.is_empty() && std::os::unix::net::UnixStream::connect(dir.join("bus")).is_ok() { continue; }
+        terminate_matching(|| sandbox_pids(&dir));
         remove_sandbox_dir(&dir);
     }
 }
@@ -162,20 +180,47 @@ fn pids_on_buses(buses: &[PathBuf]) -> Vec<u32> {
     }).collect()
 }
 
-/// SIGTERM every process on the private bus `bus`, wait briefly, SIGKILL
-/// survivors. Survivors are re-scanned rather than reused, so a pid recycled
-/// in between is signalled only if it is itself on this bus.
 fn stop_bus_clients(bus: &Path) {
     let buses = [bus.to_path_buf()];
-    let clients = pids_on_buses(&buses);
-    if clients.is_empty() { return; }
-    for pid in &clients { unsafe { libc::kill(*pid as i32, libc::SIGTERM); } }
+    terminate_matching(|| pids_on_buses(&buses));
+}
+
+// Re-scan survivors so a recycled pid is signalled only if it still matches.
+fn terminate_matching(scan: impl Fn() -> Vec<u32>) {
+    let pids = scan();
+    if pids.is_empty() { return; }
+    for pid in &pids { unsafe { libc::kill(*pid as i32, libc::SIGTERM); } }
     for _ in 0..20 {
         std::thread::sleep(std::time::Duration::from_millis(50));
-        if pids_on_buses(&buses).is_empty() { return; }
+        if scan().is_empty() { return; }
     }
-    for pid in pids_on_buses(&buses) { unsafe { libc::kill(pid as i32, libc::SIGKILL); } }
-    for _ in 0..20 { if pids_on_buses(&buses).is_empty() { break; } std::thread::sleep(std::time::Duration::from_millis(50)); }
+    for pid in scan() { unsafe { libc::kill(pid as i32, libc::SIGKILL); } }
+    for _ in 0..20 { if scan().is_empty() { break; } std::thread::sleep(std::time::Duration::from_millis(50)); }
+}
+
+type SpawnRequest = (Command, std::sync::mpsc::Sender<std::io::Result<Child>>);
+
+// PDEATHSIG fires when the forking thread exits, and start_sandbox runs on tokio blocking threads that exit after 10 s idle.
+fn spawn_tied(mut cmd: Command) -> std::io::Result<Child> {
+    static SPAWNER: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<SpawnRequest>>> = std::sync::OnceLock::new();
+    let parent = unsafe { libc::getpid() };
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 { return Err(std::io::Error::last_os_error()); }
+            if libc::getppid() != parent { libc::_exit(1); }
+            Ok(())
+        });
+    }
+    let spawner = SPAWNER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<SpawnRequest>();
+        std::thread::Builder::new().name("sandbox-spawner".into()).spawn(move || {
+            for (mut cmd, reply) in rx { let _ = reply.send(cmd.spawn()); }
+        }).expect("start sandbox spawner thread");
+        Mutex::new(tx)
+    });
+    let (reply, result) = std::sync::mpsc::channel();
+    spawner.lock().unwrap_or_else(|e| e.into_inner()).send((cmd, reply)).map_err(|_| std::io::Error::other("sandbox spawner thread is gone"))?;
+    result.recv().map_err(|_| std::io::Error::other("sandbox spawner thread is gone"))?
 }
 
 pub struct Sandbox {
@@ -192,6 +237,7 @@ pub struct Sandbox {
 #[derive(Clone, serde::Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum HostWindowOutcome {
+    Headless,
     NotNiriHost,
     WindowNotFound { error: String },
     Resized { window_id: u64, host_scale: f64, host_logical: [u32; 2], scale_note: Option<String> },
@@ -301,6 +347,12 @@ fn host_window_size(windows: &serde_json::Value, workspaces: &serde_json::Value,
 /// maps shortly after the nested Wayland socket appears, so poll briefly,
 /// bounded ~3 s) and float it at exactly `width`x`height`. Report unsupported
 /// hosts, lookup failures and action failures rather than claiming a resize.
+fn host_focused_window() -> Option<u64> {
+    host_niri_socket()?;
+    let out = Command::new("niri").args(["msg", "-j", "focused-window"]).output().ok().filter(|o| o.status.success())?;
+    serde_json::from_slice::<serde_json::Value>(&out.stdout).ok()?.get("id")?.as_u64()
+}
+
 fn size_host_window(compositor_pid: u32, width: u32, height: u32, physical: bool) -> HostWindowOutcome {
     if host_niri_socket().is_none() { return HostWindowOutcome::NotNiriHost; }
     let mut win_id = None;
@@ -360,7 +412,7 @@ fn size_host_window(compositor_pid: u32, width: u32, height: u32, physical: bool
 
 pub fn start_sandbox(id: &str, width: u32, height: u32) -> Result<(Sandbox, TargetSpec, String), String> {
     if sandbox_start_closed() { return Err("server is shutting down; refusing to start a sandbox that would not be registered or cleaned up".into()); }
-    let (kind, reason) = crate::compositor::select(crate::config::get().sandbox_compositor, crate::compositor::detect_host(|k| std::env::var(k).ok()), crate::compositor::installed)?;
+    let (kind, reason, headless) = crate::compositor::select(crate::config::get().sandbox_compositor, crate::compositor::detect_host(|k| std::env::var(k).ok()), crate::config::get().sandbox_window, crate::compositor::installed)?;
     let name = kind.name();
     let dir = data_dir().join("sandboxes").join(id);
     let runtime = dir.join("runtime");
@@ -390,7 +442,7 @@ pub fn start_sandbox(id: &str, width: u32, height: u32) -> Result<(Sandbox, Targ
     // daemon must not match its own client sweep (stop_bus_clients), which
     // has to finish before the bus is signalled.
     bus_cmd.env("XDG_RUNTIME_DIR", &runtime).env_remove("DBUS_SESSION_BUS_ADDRESS");
-    let bus_child = bus_cmd.spawn().map_err(|e| format!("start private dbus-daemon: {e}"))?;
+    let bus_child = spawn_tied(bus_cmd).map_err(|e| format!("start private dbus-daemon: {e}"))?;
     let bus_pid = bus_child.id();
     // Register before anything else can fail or the process can exit: a
     // shutdown sweep (begin_sandbox_shutdown / kill_live_sandboxes_now)
@@ -412,22 +464,31 @@ pub fn start_sandbox(id: &str, width: u32, height: u32) -> Result<(Sandbox, Targ
     let log_path = dir.join("compositor.log");
     let log_file = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
     let log_file2 = log_file.try_clone().map_err(|e| e.to_string())?;
-    let host_display = std::env::var("WAYLAND_DISPLAY").map_err(|_| "WAYLAND_DISPLAY is not set; cannot locate the host Wayland socket for the nested compositor (no guessed socket name will be used)".to_string())?;
-    let host_socket = if host_display.starts_with('/') { host_display.clone() } else {
-        let host_runtime = std::env::var("XDG_RUNTIME_DIR").map_err(|_| "XDG_RUNTIME_DIR is not set and WAYLAND_DISPLAY is not an absolute path; refusing to guess the host runtime directory".to_string())?;
-        format!("{host_runtime}/{host_display}")
-    };
-    let mut cmd = crate::compositor::launch(kind, &dir);
+    let host_focus = if headless { None } else { host_focused_window() };
+    let mut cmd = crate::compositor::launch(kind, &dir, headless);
     for var in HOST_SESSION_ROUTING_ENV { cmd.env_remove(var); }
+    if !headless {
+        let host_display = std::env::var("WAYLAND_DISPLAY").map_err(|_| "WAYLAND_DISPLAY is not set; cannot locate the host Wayland socket for the nested compositor (no guessed socket name will be used)".to_string())?;
+        let host_socket = if host_display.starts_with('/') { host_display.clone() } else {
+            let host_runtime = std::env::var("XDG_RUNTIME_DIR").map_err(|_| "XDG_RUNTIME_DIR is not set and WAYLAND_DISPLAY is not an absolute path; refusing to guess the host runtime directory".to_string())?;
+            format!("{host_runtime}/{host_display}")
+        };
+        cmd.env("WAYLAND_DISPLAY", &host_socket);
+    }
     cmd.env("XDG_RUNTIME_DIR", &runtime)
-        .env("WAYLAND_DISPLAY", &host_socket)
         .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
         .stdout(Stdio::from(log_file)).stderr(Stdio::from(log_file2));
     if sandbox_start_closed() { return Err("sandbox start aborted by server shutdown".into()); }
-    let child = cmd.spawn().map_err(|e| format!("start nested {name}: {e}"))?;
+    let child = spawn_tied(cmd).map_err(|e| format!("start nested {name}: {e}"))?;
     let compositor_pid = child.id();
     register_sandbox_pid(compositor_pid);
     guard.children.push(child);
+    // sway and labwc carry file caps, and exec of such a binary clears PDEATHSIG; this watcher kills the compositor when our pipe closes.
+    let mut watcher = Command::new("sh");
+    watcher.args(["-c", "read _; kill -KILL \"$1\"", "sh", &compositor_pid.to_string()]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    let watcher = watcher.spawn().map_err(|e| format!("start compositor watcher: {e}"))?;
+    register_sandbox_pid(watcher.id());
+    guard.children.push(watcher);
     // Wait for the child's own socket (never guess the name).
     let mut socket_name: Option<String> = None;
     for _ in 0..100 {
@@ -439,7 +500,7 @@ pub fn start_sandbox(id: &str, width: u32, height: u32) -> Result<(Sandbox, Targ
             }
         }
         if socket_name.is_some() { break; }
-        if guard.children.last_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None))) {
+        if guard.children.iter_mut().find(|c| c.id() == compositor_pid).is_some_and(|c| !matches!(c.try_wait(), Ok(None))) {
             let log = std::fs::read_to_string(&log_path).unwrap_or_default();
             return Err(format!("nested {name} exited during startup. Log:\n{}", log.chars().take(3000).collect::<String>()));
         }
@@ -463,7 +524,8 @@ pub fn start_sandbox(id: &str, width: u32, height: u32) -> Result<(Sandbox, Targ
     let mut activation_env: Vec<(&str, &Path)> = vec![("WAYLAND_DISPLAY", &wayland_socket), ("XDG_RUNTIME_DIR", &runtime)];
     if let Some((var, value)) = &ipc { activation_env.push((var, Path::new(value))); }
     update_activation_environment(&bus_addr, &activation_env)?;
-    let host_window = size_host_window(compositor_pid, width, height, kind == crate::compositor::Kind::Niri);
+    let host_window = if headless { HostWindowOutcome::Headless } else { size_host_window(compositor_pid, width, height, kind == crate::compositor::Kind::Niri) };
+    if let Some(id) = host_focus { let _ = Command::new("niri").args(["msg", "action", "focus-window", "--id", &id.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status(); }
     let has_size = |d: &crate::wayland::Discovery| d.outputs.iter().any(|o| i64::from(o.logical.width) == i64::from(width) && i64::from(o.logical.height) == i64::from(height));
     if let Ok(d) = crate::wayland::discover(&spec) {
         if let Some(o) = d.outputs.iter().find(|_| !has_size(&d)) { crate::compositor::request_size(kind, &runtime, &wayland_socket, &o.name, width, height); }
@@ -486,7 +548,7 @@ pub fn start_sandbox(id: &str, width: u32, height: u32) -> Result<(Sandbox, Targ
             if let Some((var, value)) = &ipc { registryd.env(var, value); }
             registryd
                 .stdout(Stdio::null()).stderr(Stdio::null());
-            if let Ok(child) = registryd.spawn() {
+            if let Ok(child) = spawn_tied(registryd) {
                 a11y_pid = Some(child.id());
                 register_sandbox_pid(child.id());
                 guard.children.push(child);
@@ -498,7 +560,7 @@ pub fn start_sandbox(id: &str, width: u32, height: u32) -> Result<(Sandbox, Targ
     if sandbox_start_closed() { return Err("sandbox start aborted by server shutdown".into()); }
     guard.armed = false;
     let children = Mutex::new(std::mem::take(&mut guard.children));
-    Ok((Sandbox { target_id: id.to_string(), dir, compositor_pid, compositor: kind, compositor_info: serde_json::json!({"name": name, "reason": reason, "clipboard": protocols.clipboard, "indicator": protocols.indicator}), socket_name, host_window, children }, spec, bus_addr))
+    Ok((Sandbox { target_id: id.to_string(), dir, compositor_pid, compositor: kind, compositor_info: serde_json::json!({"name": name, "reason": reason, "headless": headless, "clipboard": protocols.clipboard, "indicator": protocols.indicator}), socket_name, host_window, children }, spec, bus_addr))
 }
 
 pub fn stop_sandbox(sb: &Sandbox) {
@@ -784,18 +846,32 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_in_use_when_pid_alive_or_bus_answers() {
-        let dir = std::env::temp_dir().join(format!("wayland-mcp-sweep-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn sweep_kills_orphans_of_dead_servers_and_spares_live_ones() {
+        let root = std::env::temp_dir().join(format!("wmcp-sweep-{}", std::process::id()));
         let mut dead = Command::new("true").spawn().unwrap();
-        let pid = dead.id();
+        let dead_pid = dead.id();
         dead.wait().unwrap();
-        assert!(sandbox_in_use(std::process::id(), &dir));
-        assert!(!sandbox_in_use(pid, &dir));
-        let bus = std::os::unix::net::UnixListener::bind(dir.join("bus")).unwrap();
-        assert!(sandbox_in_use(pid, &dir), "a bus that still answers keeps the dir");
+        let start = |name: String| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(dir.join("runtime")).unwrap();
+            (Command::new("sleep").arg("30").env("XDG_RUNTIME_DIR", dir.join("runtime")).spawn().unwrap(), dir)
+        };
+        let (mut orphan, orphan_dir) = start(format!("sandbox-{dead_pid}-1"));
+        let (mut owned, owned_dir) = start(format!("sandbox-{}-1", std::process::id()));
+        let empty_dir = root.join(format!("sandbox-{dead_pid}-2"));
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let bus = std::os::unix::net::UnixListener::bind(empty_dir.join("bus")).unwrap();
+        assert_eq!(sandbox_pids(&orphan_dir), vec![orphan.id()]);
+        sweep_sandboxes_in(&root);
+        assert!(orphan.try_wait().unwrap().is_some() && !orphan_dir.exists());
+        assert!(owned.try_wait().unwrap().is_none() && owned_dir.exists());
+        assert!(empty_dir.exists(), "an answering bus with no visible owner is kept");
         drop(bus);
-        std::fs::remove_dir_all(&dir).unwrap();
+        sweep_sandboxes_in(&root);
+        assert!(!empty_dir.exists());
+        owned.kill().unwrap();
+        owned.wait().unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

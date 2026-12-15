@@ -33,7 +33,7 @@ sandbox to your real desktop.
   back afterwards.
 - Wait for the screen or a piece of text to change, and save baselines to
   compare against later.
-- Run a sandbox: a nested sway, labwc, niri, Hyprland or river session with its own Wayland socket, D-Bus
+- Run a sandbox: a headless (or, with `--sandbox-window`, windowed) sway, labwc, niri, Hyprland or river session with its own Wayland socket, D-Bus
   session, accessibility bus and clipboard. Launch apps inside it and read
   their logs.
 - Batch several actions, record traces and replay them, and record the screen
@@ -141,8 +141,9 @@ Options:
 | `--no-indicator` | Turns off the on-screen overlay that shows what the agent is doing. |
 | `--indicator-history <N>` | How many recent actions the overlay lists, newest on top (default 5, range 1-20). |
 | `--indicator-ttl-ms <MS>` | How long each action stays on the overlay before it disappears (default 5000, range 500-60000). |
-| `--sandbox-compositor <NAME>` | Compositor for sandboxes: `sway`, `labwc`, `niri`, `hyprland` or `river`. Default: the host's own when it is one of these and installed, else the first installed in that order. A named one that is missing is an error. |
-| `--sandbox-output <OUTPUT>` | Host monitor that sandbox windows open on, e.g. `eDP-1` (niri hosts; `niri msg outputs` lists names). Default: wherever the host opens new windows. |
+| `--sandbox-compositor <NAME>` | Compositor for sandboxes: `sway`, `labwc`, `niri`, `hyprland` or `river`. Default: the host's own when it can run headless and is installed, else the first installed of sway, labwc, river; with `--sandbox-window` or when none of those is installed, the host's own, else the first installed in that order. A named one that is missing is an error. |
+| `--sandbox-window` | Run sandboxes as a window on your desktop instead of headless (`WAYLAND_MCP_SANDBOX_WINDOW`). Headless needs sway, labwc or river; niri and Hyprland always run as a window, and so does any sandbox when none of the three is installed. |
+| `--sandbox-output <OUTPUT>` | Host monitor that windowed sandboxes open on, e.g. `eDP-1` (niri hosts; `niri msg outputs` lists names). Default: wherever the host opens new windows. |
 | `--tools <A,B>` | Exposes only these tools. |
 | `--exclude-tools <A,B>` | Hides these tools. |
 

@@ -761,9 +761,9 @@ impl Server {
             Err(e) => push("registry", "error", serde_json::json!({"error": e})),
         }
         let compositors: Vec<_> = crate::compositor::ALL.iter().map(|k| serde_json::json!({"name": k.name(), "path": crate::compositor::on_path(k.binary())})).collect();
-        let chosen = crate::compositor::select(crate::config::get().sandbox_compositor, crate::compositor::detect_host(|k| std::env::var(k).ok()), crate::compositor::installed);
+        let chosen = crate::compositor::select(crate::config::get().sandbox_compositor, crate::compositor::detect_host(|k| std::env::var(k).ok()), crate::config::get().sandbox_window, crate::compositor::installed);
         match chosen {
-            Ok((k, reason)) => push("sandbox_compositor", "available", serde_json::json!({"chosen": k.name(), "reason": reason, "compositors": compositors})),
+            Ok((k, reason, headless)) => push("sandbox_compositor", "available", serde_json::json!({"chosen": k.name(), "reason": reason, "headless": headless, "compositors": compositors})),
             Err(e) => push("sandbox_compositor", "missing", serde_json::json!({"error": e, "compositors": compositors})),
         }
         for bin in ["ffmpeg", "ffprobe"] {
@@ -1735,7 +1735,7 @@ impl Server {
         let mut body = serde_json::json!({"target": id, "kind": "sandbox", "socket": socket, "session_bus": bus, "outputs": info, "requested": {"width": req_w, "height": req_h}, "host_window": host_window, "compositor": compositor, "note": "Use target_select to make it active, or pass target explicitly where supported. Desktop-interaction isolation only. A transform on the nested output (nested niri advertises Flipped180) is already corrected for in captures."});
         if !disc.as_ref().is_ok_and(|d| d.outputs.iter().any(|o| i64::from(o.logical.width) == i64::from(req_w) && i64::from(o.logical.height) == i64::from(req_h))) {
             body["size_mismatch"] = serde_json::json!(true);
-            body["size_note"] = serde_json::json!("No discovered output has the requested logical width and height: the nested compositor is a window on the host, and the host compositor decides its size; automatic resize is supported only on a niri host, where the window is floated and resized.");
+            body["size_note"] = if body["compositor"]["headless"] == true { serde_json::json!("No discovered output has the requested logical width and height: the headless guest did not accept the mode.") } else { serde_json::json!("No discovered output has the requested logical width and height: the nested compositor is a window on the host, and the host compositor decides its size; automatic resize is supported only on a niri host, where the window is floated and resized.") };
         }
         Ok(json_result(&body))
     }

@@ -128,7 +128,8 @@ and recapture if the desktop changes.
 Every `call` starts on `host` and shuts down its own server. State is per server,
 not shared by later invocations:
 
-- Sandboxes and selected targets: shutdown stops nested compositors/private buses.
+- Sandboxes run headless (sway, labwc, river); `--sandbox-window` opens them as a
+  window on the desktop. Shutdown stops nested compositors/private buses.
   `call sandbox_start` cannot prepare a sandbox for another call.
 - Shot images/ids, layout tracking and counters: `read_text`, `find_text`, `diff`
   and shot-id-based input cannot consume a prior call's capture.
