@@ -178,9 +178,15 @@ impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, ()> f
 
 pub struct Captured { pub rgba: Vec<u8>, pub width: u32, pub height: u32, pub output: OutputInfo, pub cursor_composited: bool }
 
-pub fn capture_output(spec: &TargetSpec, output_name: Option<&str>) -> Result<Captured, String> { capture_output_cursor(spec, output_name, false) }
-pub fn capture_output_cursor(spec: &TargetSpec, output_name: Option<&str>, cursor: bool) -> Result<Captured, String> { capture_output_via(spec, output_name, cursor, false) }
-fn capture_output_via(spec: &TargetSpec, output_name: Option<&str>, cursor: bool, force_wlr: bool) -> Result<Captured, String> {
+pub fn capture_output(spec: &TargetSpec, output_name: Option<&str>) -> Result<Captured, String> {
+    capture_output_cursor(spec, output_name, false)?.ok_or_else(|| "native capture unsupported on this target".into())
+}
+
+/// None means the compositor lacks native capture. Errors from an advertised backend are terminal.
+pub fn capture_output_cursor(spec: &TargetSpec, output_name: Option<&str>, cursor: bool) -> Result<Option<Captured>, String> {
+    capture_output_via(spec, output_name, cursor, false)
+}
+fn capture_output_via(spec: &TargetSpec, output_name: Option<&str>, cursor: bool, force_wlr: bool) -> Result<Option<Captured>, String> {
     let disc = discover(spec)?;
     let output = match output_name {
         Some(n) => disc.outputs.iter().find(|o| o.name == n).cloned().ok_or_else(|| format!("output {n} not found; available: {:?}", disc.outputs.iter().map(|o| &o.name).collect::<Vec<_>>()))?,
@@ -196,11 +202,12 @@ fn capture_output_via(spec: &TargetSpec, output_name: Option<&str>, cursor: bool
     let out_global = *disc.output_names.get(idx).ok_or("wl_output global name missing for output")?;
     let advertised = globals.contents().clone_list().iter().find(|g| g.name == out_global).map(|g| g.version).unwrap_or(1);
     let wl_out: wl_output::WlOutput = globals.registry().bind(out_global, advertised.min(4), &qh, ());
-    let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).map_err(|_| "wl_shm not advertised; screencopy capture unsupported on this target".to_string())?;
-    let use_ext = !force_wlr && capture_protocol(|i| globals.contents().with_list(|l| l.iter().any(|g| g.interface == i))) == Some(EXT_CAPTURE);
+    let has = |i: &str| globals.contents().with_list(|l| l.iter().any(|g| g.interface == i));
+    let Some(protocol) = capture_protocol(has).filter(|_| has("wl_shm")) else { return Ok(None) };
+    let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).map_err(|e| format!("bind wl_shm: {e}"))?;
     let mut wlr_frame = None;
     let mut ext_session = None;
-    let (format, width, height, stride) = if use_ext {
+    let (format, width, height, stride) = if !force_wlr && protocol == EXT_CAPTURE {
         let sources: ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1 = globals.bind(&qh, 1..=1, ()).map_err(|e| format!("bind ext output capture source: {e}"))?;
         let mgr: ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1 = globals.bind(&qh, 1..=1, ()).map_err(|e| format!("bind ext image copy capture: {e}"))?;
         let source = sources.create_source(&wl_out, &qh, ());
@@ -218,7 +225,7 @@ fn capture_output_via(spec: &TargetSpec, output_name: Option<&str>, cursor: bool
         (f, w, h, w * 4)
     } else {
         let mgr: zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1 = globals.bind(&qh, 1..=3, ())
-            .map_err(|_| "neither ext-image-copy-capture nor zwlr_screencopy_manager_v1 advertised; native capture unsupported on this target (portal capture is a separate, consented path)".to_string())?;
+            .map_err(|e| format!("bind wlr screencopy manager: {e}"))?;
         wlr_frame = Some(mgr.capture_output(if cursor { 1 } else { 0 }, &wl_out, &qh, ()));
         queue.roundtrip(&mut state).map_err(|e| format!("capture roundtrip: {e}"))?;
         let info = state.buffer_info.ok_or("compositor sent no screencopy buffer info (failed or unsupported)")?;
@@ -276,7 +283,7 @@ fn capture_output_via(spec: &TargetSpec, output_name: Option<&str>, cursor: bool
         rgba = flipped;
     }
     let (rgba, width, height) = apply_output_transform(rgba, width, height, output.transform_code);
-    Ok(Captured { rgba, width, height, output, cursor_composited: cursor })
+    Ok(Some(Captured { rgba, width, height, output, cursor_composited: cursor }))
 }
 
 /// Apply the wl_output transform so returned pixels are in upright logical
@@ -349,7 +356,7 @@ mod tests {
         let output = std::env::var("WAYLAND_MCP_PARITY_OUTPUT").ok();
         let spec = TargetSpec { id: "parity".into(), socket: socket.into(), session_bus: None, kind: "parity".into() };
         let diff = |a: &Captured, b: &Captured| (a.rgba.iter().zip(&b.rgba).filter(|(x, y)| x != y).count(), a.rgba.iter().zip(&b.rgba).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0));
-        let timed = |cursor, force_wlr| { let t = std::time::Instant::now(); let c = capture_output_via(&spec, output.as_deref(), cursor, force_wlr).unwrap(); (c, t.elapsed().as_millis()) };
+        let timed = |cursor, force_wlr| { let t = std::time::Instant::now(); let c = capture_output_via(&spec, output.as_deref(), cursor, force_wlr).unwrap().expect("native capture unavailable"); (c, t.elapsed().as_millis()) };
         for cursor in [false, true] {
             let (ext, ext_ms) = timed(cursor, false);
             let (wlr, wlr_ms) = timed(cursor, true);
