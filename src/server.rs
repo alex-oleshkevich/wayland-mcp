@@ -451,10 +451,11 @@ impl Server {
             let t = target.clone(); let o = output_name.clone();
             tokio::task::spawn_blocking(move || wayland::capture_output_cursor(&t, o.as_deref(), cursor)).await.map_err(|e| err(e.to_string()))?
         };
-        match native {
-            Ok(c) => Ok(c),
-            Err(e) => {
-                if !e.contains("not advertised") || target.kind == "sandbox" { return Err(err(e)); }
+        match native.map_err(err)? {
+            Some(c) => Ok(c),
+            None => {
+                let e = "native capture unsupported on this target";
+                if target.kind == "sandbox" { return Err(err(e)); }
                 if !crate::portal_session::portal_enabled() {
                     return Err(err(format!("{e}. Portal capture is available but not enabled: start the server with --portal (or WAYLAND_MCP_PORTAL=1) to opt into an explicitly consented ScreenCast session (a dialog will ask the user). No other capture mechanism will be substituted.")));
                 }
